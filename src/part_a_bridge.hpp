@@ -17,5 +17,5 @@ class PartABridge
 {
 public:
     using WakeGreeting=std::function<void(const std::function<bool()>& cancelled)>;
-    PartAResult waitForText(WakeGreeting greeting={});
+    PartAResult waitForText(WakeGreeting greeting={}, const std::function<void()>& poll={});
 };

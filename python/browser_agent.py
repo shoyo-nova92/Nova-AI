@@ -13,17 +13,21 @@ import sys
 import uuid
 import shutil
 import time
+import subprocess
+import urllib.request
+import datetime as dt
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
 HOST = "127.0.0.1"
 PORT = 47621
+PROTOCOL_VERSION = 2
 MAX_BODY = 64 * 1024
 _browser = None
 _context = None
 _page = None
-_channel = "msedge"
+_channel = os.environ.get('NOVA_BROWSER', 'auto')
 _playwright = None
 _import_error = None
 _observation_token = ""
@@ -33,6 +37,7 @@ _downloads = []
 _download_expected = False
 _watched_pages = set()
 _pending_popups = []
+_session_discovery = None
 
 
 
@@ -40,7 +45,13 @@ class StaleElementError(ValueError):
     pass
 
 
+class BrowserSessionRequired(RuntimeError):
+    pass
+
+
 def failure_category(exc):
+    if isinstance(exc, BrowserSessionRequired):
+        return 'browser_session_required'
     if isinstance(exc, StaleElementError):
         return "stale_element"
     # Playwright is loaded lazily; importing this module must work without it.
@@ -143,15 +154,60 @@ def tab_id(page):
     return _tab_ids[page]
 
 
-def ensure_browser(channel: str = "msedge"):
+def discover_browser_sessions():
+    """Read browser process metadata, never cookies or profile credentials."""
+    base = Path(os.environ.get('LOCALAPPDATA', Path.home() / 'AppData/Local'))
+    profiles = [('brave', base/'BraveSoftware/Brave-Browser/User Data'),
+                ('chrome', base/'Google/Chrome/User Data'), ('msedge', base/'Microsoft/Edge/User Data')]
+    running, candidates = [], []
+    if os.name == 'nt':
+        try:
+            script = "Get-CimInstance Win32_Process -Filter \"Name='brave.exe' OR Name='chrome.exe' OR Name='msedge.exe'\" | Select-Object Name,ProcessId,CommandLine | ConvertTo-Json -Compress"
+            output = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', script],
+                                    capture_output=True, text=True, timeout=8, creationflags=subprocess.CREATE_NO_WINDOW)
+            records = json.loads(output.stdout or '[]')
+            if isinstance(records, dict): records = [records]
+            for item in records:
+                command = item.get('CommandLine') or ''
+                if '--type=' in command: continue
+                browser = {'brave.exe':'brave', 'chrome.exe':'chrome', 'msedge.exe':'msedge'}.get(item['Name'].lower())
+                running.append({'browser':browser, 'process_id':item['ProcessId']})
+                port = re.search(r'--remote-debugging-port[= ](\d+)', command)
+                if port and int(port[1]): candidates.append((browser, int(port[1])))
+                directory = re.search(r'--user-data-dir(?:=|\s+)(?:"([^"]+)"|([^\s]+))', command)
+                if directory: profiles.append((browser, Path(directory[1] or directory[2])))
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+    for browser, profile in profiles:
+        try: candidates.append((browser, int((profile/'DevToolsActivePort').read_text().splitlines()[0])))
+        except (OSError, ValueError, IndexError): pass
+    endpoints = []
+    for browser, port in dict.fromkeys(candidates):
+        if not 1 <= port <= 65535: continue
+        endpoint = f'http://127.0.0.1:{port}'
+        try:
+            # Ignore proxy settings for a local debugging service.
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(endpoint+'/json/version', timeout=0.5) as response: version = json.load(response)
+            if version.get('webSocketDebuggerUrl'): endpoints.append({'browser':browser, 'endpoint':endpoint})
+        except (OSError, ValueError): pass
+    return {'running_browsers':running, 'debug_sessions':endpoints}
+
+
+def ensure_browser(channel=None):
     global _playwright, _context, _page, _channel, _import_error, _browser, _session_mode
-    if channel not in ("msedge", "chrome"):
-        raise ValueError("Browser channel must be msedge or chrome.")
-    if _context is not None and _channel == channel:
-        if _page is None or _page.is_closed():
-            _page = _context.new_page()
-        watch_page(_page)
-        return
+    global _session_discovery
+    channel = channel or os.environ.get('NOVA_BROWSER', 'auto').lower()
+    if channel not in ('auto', 'msedge', 'chrome', 'brave'):
+        raise ValueError('Browser must be auto, msedge, chrome or brave.')
+    if _context is not None and (channel == 'auto' or _channel == channel):
+        try:
+            _context.pages  # Disconnected/closed contexts cannot be reused.
+        except Exception:
+            _context = None
+        else:
+            if _page is not None and not _page.is_closed(): watch_page(_page)
+            return
     if _context is not None:
         try:
             if _session_mode == "isolated":
@@ -161,8 +217,9 @@ def ensure_browser(channel: str = "msedge"):
         _context = None
         _page = None
     try:
-        from playwright.sync_api import sync_playwright
-        _playwright = _playwright or sync_playwright().start()
+        if _playwright is None:
+            from playwright.sync_api import sync_playwright
+            _playwright = sync_playwright().start()
     except Exception as exc:
         _import_error = str(exc)
         raise RuntimeError(
@@ -171,8 +228,17 @@ def ensure_browser(channel: str = "msedge"):
         ) from exc
 
     endpoint = os.environ.get("NOVA_BROWSER_CDP_URL", "")
+    if not endpoint:
+        _session_discovery = discover_browser_sessions()
+        sessions = [s for s in _session_discovery['debug_sessions'] if channel == 'auto' or s['browser'] == channel]
+        if len(sessions) > 1:
+            raise BrowserSessionRequired('Several browser sessions are accessible. Set NOVA_BROWSER_CDP_URL to the session you want Nova to use.')
+        if sessions: endpoint, channel = sessions[0]['endpoint'], sessions[0]['browser']
     if endpoint:
-        _browser = _playwright.chromium.connect_over_cdp(validate_cdp_endpoint(endpoint), timeout=10000)
+        try:
+            _browser = _playwright.chromium.connect_over_cdp(validate_cdp_endpoint(endpoint), timeout=10000)
+        except Exception as exc:
+            raise BrowserSessionRequired('The existing browser connection is unavailable. Reconnect NOVA_BROWSER_CDP_URL; no replacement browser was launched.') from exc
         if not _browser.contexts:
             raise RuntimeError("Connected browser has no accessible context.")
         _context = _browser.contexts[0]
@@ -180,20 +246,30 @@ def ensure_browser(channel: str = "msedge"):
         _channel = channel
         # Do not observe or navigate an arbitrary private user tab by default.
         # Existing tabs require an explicit filtered tabs query and select_tab.
-        _page = _context.new_page()
-        watch_page(_page)
+        _page = None  # tabs/select_tab chooses a real existing tab; no empty tab.
         return
+    if os.environ.get('NOVA_BROWSER_MODE', 'attach').lower() != 'managed':
+        names = ', '.join(sorted({r['browser'] for r in _session_discovery['running_browsers']})) or 'no discoverable browser'
+        raise BrowserSessionRequired(f'I found {names}, but no accessible debugging connection. I cannot read its tabs or DOM yet. Connect a local CDP browser with NOVA_BROWSER_CDP_URL, or explicitly choose NOVA_BROWSER_MODE=managed for Nova\'s persistent profile. No new browser was opened.')
+    if channel == 'auto': channel = os.environ.get('NOVA_BROWSER', 'msedge')
+    if channel == 'auto': channel = 'msedge'
     base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
     profile = Path(base) / "Nova" / "BrowserProfile" / channel
     profile.mkdir(parents=True, exist_ok=True)
     try:
-        _context = _playwright.chromium.launch_persistent_context(
+        launch = dict(
             user_data_dir=str(profile),
-            channel=channel,
             headless=False,
             accept_downloads=True,
             args=["--no-first-run", "--no-default-browser-check"],
         )
+        if channel == 'brave':
+            paths = [Path(os.environ.get(root, ''))/'BraveSoftware/Brave-Browser/Application/brave.exe' for root in ('PROGRAMFILES', 'LOCALAPPDATA', 'PROGRAMFILES(X86)')]
+            executable = next((p for p in paths if p.is_file()), None)
+            if not executable: raise BrowserSessionRequired('Brave executable was not found.')
+            launch['executable_path'] = str(executable)
+        else: launch['channel'] = channel
+        _context = _playwright.chromium.launch_persistent_context(**launch)
     except Exception as exc:
         raise RuntimeError(
             f"Could not launch installed browser channel '{channel}': {exc}"
@@ -247,8 +323,60 @@ def classify_page(url: str, snapshot: dict) -> tuple[str, bool, list[str]]:
     # One-time-code fields are useful evidence but are not enough alone to label a page login.
     if snapshot.get("visible_auth_form"):
         evidence.append("visible_auth_form")
-    auth_required = bool(snapshot.get("visible_password_input") or snapshot.get("visible_auth_form"))
+    if snapshot.get('visible_auth_dialog'):
+        evidence.append('visible_auth_dialog')
+    if snapshot.get('auth_heading'):
+        evidence.append(snapshot['auth_heading'])
+    text = snapshot.get('visible_text', '')
+    barrier = re.search(r'\b(?:sign[ -]?in|log[ -]?in)\s+(?:is required\s+)?to\s+(?:edit|make changes|continue|access|view|use)|\byou (?:must|need to) (?:sign[ -]?in|log[ -]?in)|\b(?:sign[ -]?in|log[ -]?in) (?:is )?required\b|\b(?:request access|you (?:do not|don.t) have (?:edit )?access)\b', text, re.I)
+    if barrier: evidence.append(barrier[0])
+    auth_required = bool(snapshot.get("visible_password_input") or snapshot.get("visible_auth_form") or snapshot.get('visible_auth_dialog') or snapshot.get('auth_heading') or barrier)
     return ("auth_required" if auth_required else "content"), auth_required, evidence
+
+
+def capture_dom(page):
+    """Complete loaded DOM, including accessible frames and open shadow roots.
+
+    Passwords, hidden credential values and executable script bodies are redacted
+    from the copy; nothing is removed or changed in the real page.
+    """
+    frames = []
+    for frame in page.frames:
+        try:
+            data = frame.evaluate(r'''() => {
+              const shadows=[];
+              const serialize=(root,path)=>{
+                for(const [index,node] of [...root.querySelectorAll('*')].entries())
+                  if(node.shadowRoot) shadows.push({host:path+'/'+index,html:serialize(node.shadowRoot,path+'/'+index)});
+                const copy=root.nodeType===Node.DOCUMENT_FRAGMENT_NODE?document.createDocumentFragment():root.cloneNode(true);
+                if(root.nodeType===Node.DOCUMENT_FRAGMENT_NODE)for(const child of root.childNodes)copy.appendChild(child.cloneNode(true));
+                const originals=root.querySelectorAll('input,textarea,option'),clones=copy.querySelectorAll('input,textarea,option');
+                originals.forEach((node,index)=>{
+                  const clone=clones[index];
+                  if(node.matches('input')&&!node.matches('[type="password"],[type="hidden"],[autocomplete="one-time-code"],[autocomplete^="cc-"]'))clone.setAttribute('value',node.value);
+                  if(node.matches('input[type="checkbox"],input[type="radio"]'))clone.toggleAttribute('checked',node.checked);
+                  if(node.matches('textarea'))clone.textContent=node.value;
+                  if(node.matches('option'))clone.toggleAttribute('selected',node.selected);
+                });
+                for(const node of copy.querySelectorAll('script')) node.textContent='[script body redacted]';
+                for(const node of copy.querySelectorAll('input[type="password"],input[type="hidden"],input[autocomplete="one-time-code"],input[autocomplete^="cc-"],meta[name*="token" i],meta[name*="csrf" i]')){
+                  node.removeAttribute('value');node.removeAttribute('content');
+                }
+                for(const node of [copy,...copy.querySelectorAll('*')]) for(const attr of [...(node.attributes||[])])
+                  if(/(?:token|secret|password|nonce|authorization)/i.test(attr.name)) node.removeAttribute(attr.name);
+                copy.removeAttribute?.('data-nova-observation-token');
+                return copy.outerHTML || [...copy.childNodes].map(n=>n.outerHTML||n.textContent).join('');
+              };
+              const html=serialize(document.documentElement,'document');
+              const visible=el=>{const r=el.getBoundingClientRect(),s=getComputedStyle(el);return r.width>0&&r.height>0&&s.visibility!=='hidden'&&s.display!=='none';};
+              return {html,shadow_roots:shadows,ready_state:document.readyState,visible_text:document.body?.innerText||'',visible_password_input:[...document.querySelectorAll('input[type=password]')].some(visible)};
+            }''')
+            frames.append({'url':frame.url, 'name':frame.name, **data})
+        except Exception as exc:
+            frames.append({'url':frame.url, 'capture_error':str(exc)})
+    return {'frames':frames, 'truncated':False, 'complete':all('capture_error' not in f for f in frames),
+            'scope':'Loaded frame documents and open shadow roots. Unloaded/virtualized content and closed shadow roots are not exposed.',
+            'redactions':['password/hidden/OTP/payment values', 'credential attributes', 'script bodies']}
 
 
 def observe_page(page, query="", role_filter="", offset=0, max_results=100):
@@ -335,7 +463,7 @@ def observe_page(page, query="", role_filter="", offset=0, max_results=100):
       const readable = [];
       const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
       let current, size = 0;
-      while ((current = walker.nextNode()) && size < 8000) {
+      while ((current = walker.nextNode())) {
         const parent = current.parentElement;
         if (!parent || parent.closest('input,textarea,select,[contenteditable],script,style') || !visible(parent)) continue;
         const text = (current.textContent || '').trim();
@@ -356,21 +484,35 @@ def observe_page(page, query="", role_filter="", offset=0, max_results=100):
                 focused: !!active && active === document.activeElement, editable: activeEditable,
                 enabled: !!active && !active.matches(':disabled') && active.getAttribute('aria-disabled') !== 'true',
                 value: activeEditable ? String(active.innerText || active.value || '').slice(0, 300) : ''},
-        visible_text: ((document.body && document.body.innerText) || '').slice(0, 8000),
-        readable_text: readable.join('\n').slice(0,8000),
-        dialogs: [...document.querySelectorAll('[role="dialog"],[aria-modal="true"],dialog[open]')].filter(visible).slice(0,5).map(el => ({text:(el.innerText||'').slice(0,8000), modal:el.matches('[aria-modal="true"],dialog[open]')})),
+        visible_text: ((document.body && document.body.innerText) || ''),
+        readable_text: readable.join('\n'),
+        dialogs: [...document.querySelectorAll('[role="dialog"],[aria-modal="true"],dialog[open]')].filter(visible).map(el => ({text:(el.innerText||''), modal:el.matches('[aria-modal="true"],dialog[open]')})),
         regions: [...document.querySelectorAll('[role="dialog"],[aria-modal="true"],dialog[open],aside,[role="complementary"]')].filter(visible).map(el=>({role:roleOf(el),label:nameOf(el),checkboxes:[...el.querySelectorAll('input[type=checkbox],[role=checkbox]')].filter(visible).map(c=>({label:nameOf(c)||(c.parentElement?.innerText||'').trim().slice(0,300),checked:c.matches('input')?c.checked:c.getAttribute('aria-checked')})),text:(el.innerText||'').slice(0,8000),truncated:(el.innerText||'').length>8000})),
         ready_state: document.readyState,
         visible_password_input: visiblePasswords,
         visible_otp_input: visibleOtp,
         visible_auth_form: visibleAuthForm,
+        visible_auth_dialog: [...document.querySelectorAll('[role="dialog"],[aria-modal="true"],dialog[open]')].some(el=>visible(el)&&/\b(?:sign[ -]?in|log[ -]?in|authenticate)\b/i.test(el.innerText||'')),
+        auth_heading: [...document.querySelectorAll('h1,h2,[role="heading"]')].filter(visible).map(el=>(el.innerText||'').trim()).find(text=>/^(?:sign[ -]?in|log[ -]?in|log into|sign into|verify your identity)\b/i.test(text))||'',
         document_has_body: !!document.body
       };
     }""", {"token": _observation_token, "query": query, "role_filter": role_filter, "offset": offset, "max_results": max_results})
+    dom_snapshot = capture_dom(page)
     page_kind, auth_required, auth_evidence = classify_page(page.url, snapshot)
+    for frame, captured in zip(page.frames, dom_snapshot['frames']):
+        if frame == page.main_frame: continue
+        try:
+            if not frame.frame_element().is_visible(): continue
+        except Exception: continue
+        kind, required, evidence = classify_page(frame.url, captured)
+        if required:
+            page_kind, auth_required = kind, True
+            auth_evidence.extend('frame '+frame.url+': '+item for item in evidence)
     return {"success": True, "browser_ready": True, "url": page.url, "title": page.title(), "active_tab_id": tab_id(page),
             "page_kind": page_kind, "auth_required": auth_required,
             "auth_evidence": auth_evidence,
+            "dom_snapshot": dom_snapshot,
+            "observed_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
             "visible_text": snapshot.get("visible_text", ""),
             "readable_text": snapshot.get("readable_text", ""),
             "session_mode": _session_mode,
@@ -389,15 +531,15 @@ def execute(payload):
         raise ValueError("Request body must be a JSON object.")
     command = payload.get("command")
     if command == "health":
-        return {"success": True, "service": "NovaBrowserAgent", "browser_ready": _context is not None}
+        return {"success": True, "service": "NovaBrowserAgent", "protocol_version":PROTOCOL_VERSION, "browser_ready": _context is not None}
     if command == "launch":
-        requested = payload.get("browser", "msedge")
+        requested = payload.get("browser", os.environ.get('NOVA_BROWSER', 'auto'))
         channel = {"edge": "msedge", "microsoft edge": "msedge", "msedge": "msedge",
-                   "chrome": "chrome", "google chrome": "chrome"}.get(str(requested).lower())
+                   "chrome": "chrome", "google chrome": "chrome", 'brave':'brave', 'auto':'auto'}.get(str(requested).lower())
         if not channel:
             raise ValueError("Only installed Edge or Chrome channels are supported by the browser agent.")
         ensure_browser(channel)
-        return {"success": True, "browser": channel, "url": _page.url,
+        return {"success": True, "browser": _channel, "url": _page.url if _page else '', 'session_mode':_session_mode,
                 "message": f"Controlled {channel} browser is ready."}
     if command == "tabs":
         ensure_browser(_channel)
@@ -405,19 +547,15 @@ def execute(payload):
         if not isinstance(target, str) or len(target)>500:
             raise ValueError("Tab filter must be a bounded string.")
         items=[]
-        for page in _context.pages[:100]:
+        for page in _context.pages:
             if page.is_closed():
                 continue
             url=page.url
             if target and target.casefold() not in (url+" "+page.title()).casefold():
                 continue
             origin=urlsplit(url)
-            item={"id":tab_id(page), "origin":origin.scheme+"://"+origin.netloc}
-            if target:
-                item.update(url=url,title=page.title())
+            item={"id":tab_id(page), "origin":origin.scheme+"://"+origin.netloc, 'url':url, 'title':page.title()}
             items.append(item)
-            if len(items)>=20:
-                break
         return {"success":True,"session_mode":_session_mode,"tabs":items,"message":"Observed connected browser tabs, filtered locally."}
     if command == "select_tab":
         if _context is None:
@@ -439,15 +577,25 @@ def execute(payload):
         ensure_browser(payload.get("browser", _channel))
         # Navigation always waits for DOMContentLoaded before checking the requested condition.
         if _session_mode == "user_attached_cdp":
-            matches=[page for page in _context.pages if not page.is_closed() and page.url == url]
+            matches=[page for page in _context.pages if not page.is_closed() and page.url.rstrip('/') == url.rstrip('/')]
+            if not matches:
+                origin=urlsplit(url)
+                matches=[page for page in _context.pages if not page.is_closed() and (urlsplit(page.url).scheme,urlsplit(page.url).netloc)==(origin.scheme,origin.netloc)]
             if len(matches)==1:
                 _page=matches[0]
-            elif _page.url != "about:blank" and _page.url != url:
+            elif len(matches)>1 and _page not in matches:
+                raise BrowserSessionRequired('Several matching tabs are already open. Use browser.tabs and select the intended tab; no duplicate tab was opened.')
+            elif _page is None or _page.is_closed() or (_page.url != "about:blank" and _page.url != url):
                 _page=_context.new_page()
             watch_page(_page)
-        _page.goto(url, wait_until="domcontentloaded", timeout=timeout)
+        elif _page is None or _page.is_closed():
+            _page = _context.new_page()
+            watch_page(_page)
+        if _page.url.rstrip('/') != url.rstrip('/'):
+            _page.goto(url, wait_until="domcontentloaded", timeout=timeout)
         dom = wait_for_condition(_page, condition, selector, timeout)
         return {"success": True, "url": _page.url, "title": _page.title(), "dom": dom,
+                'post_action_observation':observe_page(_page),
                 "selector": selector or None, "ready_condition": condition,
                 "message": "Navigation completed and DOM readiness condition satisfied."}
     if command == "wait_for":
@@ -459,6 +607,7 @@ def execute(payload):
         ensure_browser(payload.get("browser", _channel))
         dom = wait_for_condition(_page, condition, selector, timeout)
         return {"success": True, "url": _page.url, "title": _page.title(), "dom": dom,
+                'post_action_observation':observe_page(_page),
                 "selector": selector or None, "ready_condition": condition,
                 "message": "Current page DOM readiness condition satisfied."}
     if command == "observe":
@@ -468,7 +617,8 @@ def execute(payload):
                     "auth_evidence": [], "elements": [],
                     "message": "Nova's controlled browser has not been started."}
         if _page is None or _page.is_closed():
-            _page = _context.new_page()
+            return {'success':True, 'browser_ready':True, 'session_mode':_session_mode, 'elements':[],
+                    'message':'Select an existing tab using browser.tabs and browser.select_tab before observing.'}
         # Pump pending page events before choosing the page to inspect.
         _page.evaluate("() => document.readyState")
         adopt_popup(_page)
@@ -519,18 +669,21 @@ def execute(payload):
             # reinterpret an observed ID as an index in a newly enumerated list.
             if not re.fullmatch(r"[0-9a-f]{32}-[1-9][0-9]*", element_id):
                 raise StaleElementError("element_id is invalid or stale; observe again.")
-            locator = _page.locator(f'[data-nova-observation-token="{element_id}"]')
-            if locator.count() != 1:
+            locators = [frame.locator(f'[data-nova-observation-token="{element_id}"]') for frame in _page.frames]
+            matches = [(locator,locator.count()) for locator in locators]
+            if sum(count for _,count in matches) != 1:
                 raise StaleElementError("Observed element ID is stale or no longer unique; observe again.")
+            locator = next(locator for locator,count in matches if count)
             if not locator.is_visible():
                 raise StaleElementError("Observed target is no longer visible; observe again.")
         else:
             if not role or not text:
                 raise ValueError("Provide element_id or both role and text.")
-            locator = _page.get_by_role(role, name=text, exact=True)
-            count = locator.count()
+            matches = [(frame.get_by_role(role, name=text, exact=True), frame.get_by_role(role, name=text, exact=True).count()) for frame in _page.frames]
+            count = sum(count for _,count in matches)
             if count != 1:
                 raise ValueError(f"Expected exactly one element matching role={role!r}, text={text!r}; found {count}. Observe and clarify if ambiguous.")
+            locator = next(locator for locator,count in matches if count)
         if command == "download":
             directory=Path(payload.get("location", ""))
             if not directory.is_absolute() or not directory.is_dir():
@@ -628,7 +781,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path != "/health":
             self.send_json(404, {"success": False, "error": "Not found."})
             return
-        self.send_json(200, {"success": True, "service": "NovaBrowserAgent"})
+        self.send_json(200, {"success": True, "service": "NovaBrowserAgent", "protocol_version":PROTOCOL_VERSION})
 
     def do_POST(self):
         if self.path != "/command":

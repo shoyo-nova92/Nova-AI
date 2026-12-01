@@ -5,6 +5,7 @@
 #include "part_a_bridge.hpp"
 
 #include <cstdio>
+#include <io.h>
 #include <cstdlib>
 #include <string>
 #include <iostream>
@@ -12,7 +13,7 @@
 
 using namespace std;
 
-PartAResult PartABridge::waitForText(WakeGreeting greeting)
+PartAResult PartABridge::waitForText(WakeGreeting greeting, const std::function<void()>& poll)
 {
     static std::atomic<unsigned> sequence{0};
     const auto identity="Local\\NovaVoice_"+std::to_string(GetCurrentProcessId())+"_"+std::to_string(++sequence);
@@ -74,15 +75,16 @@ PartAResult PartABridge::waitForText(WakeGreeting greeting)
         << endl;
 
     char buffer[4096];
-
-    while (
-        fgets(
-            buffer,
-            sizeof(buffer),
-            pipe
-        ) != nullptr
-    )
-    {
+    const auto pipeHandle = reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(pipe)));
+    if (poll) setvbuf(pipe, nullptr, _IONBF, 0);
+    while (true) {
+        if (poll) {
+            DWORD available = 0;
+            poll();
+            if (!PeekNamedPipe(pipeHandle, nullptr, 0, nullptr, &available, nullptr)) break;
+            if (!available) { Sleep(50); continue; }
+        }
+        if (!fgets(buffer, sizeof(buffer), pipe)) break;
         string line(buffer);
 
         cout

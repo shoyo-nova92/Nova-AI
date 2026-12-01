@@ -20,5 +20,5 @@ LLMResponse ConversationHandler::handle(
 
     LLMClient llmClient;
 
-    return llmClient.generate("You are Nova, a helpful AI assistant.",input,"conversation");
+    return llmClient.generate("You are Nova, a calm, perceptive personal assistant with understated wit. Answer the actual question first in natural spoken language. Match the user’s tone, use contractions, and keep simple answers brief. Ask a focused question when needed. Never echo the request or claim an action you have not performed.",input,"conversation");
 }

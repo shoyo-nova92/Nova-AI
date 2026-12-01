@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>Nova Companion</title><link rel="stylesheet" href="popup.css"><script src="popup.js" defer></script></head>
+<body>
+<h1>Nova Companion</h1>
+<p id="status" role="status">Checking connection…</p>
+<label for="pairing">Pairing code</label>
+<input id="pairing" type="password" autocomplete="off" placeholder="Only needed for first setup" maxlength="64">
+<div class="row"><button id="connect">Connect</button><button id="disconnect">Disconnect</button></div>
+<h2>Sites Nova can use</h2>
+<p>Grant a site to share its open tabs and visible page content with Nova.</p>
+<p id="scope" role="status">Checking site access…</p>
+<div class="row"><button id="grant-all">Allow all websites</button><button id="revoke-all">Turn off all-site access</button></div>
+<p>All-site access persists in this Brave profile. Action prompts depend on your Nova settings.</p>
+<div class="row"><button id="ocr">Enable visual OCR</button></div>
+<p>OCR reads the selected tab locally. Brave may show a debugging notice during capture.</p>
+<label for="site">Site origin</label>
+<input id="site" type="url" autocomplete="off" placeholder="https://example.com">
+<div class="row"><button id="grant">Grant site access</button><button id="revoke">Revoke selected site</button></div>
+<ul id="sites"></ul>
+<p id="notice" role="alert"></p>
+</body></html>

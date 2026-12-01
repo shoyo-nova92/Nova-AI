@@ -2,6 +2,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include "openrouter_keys.hpp"
 #include <windows.h>
 #include <mmsystem.h>
 #include <sapi.h>
@@ -75,16 +76,25 @@ bool windowsVoice(const std::string& text,const std::function<bool()>& cancelled
 #endif
 }
 }
-SpeechOptions SpeechOptions::fromEnvironment(){SpeechOptions options;options.enabled=flag("NOVA_TTS_ENABLED",true);options.windowsFallback=lower(setting("NOVA_TTS_FALLBACK","windows"))=="windows";options.playback=flag("NOVA_TTS_PLAYBACK",true);options.cache=flag("NOVA_TTS_CACHE",true);options.narrateProgress=flag("NOVA_TTS_NARRATE_PROGRESS",true);options.endpoint=setting("NOVA_TTS_ENDPOINT",options.endpoint);options.model=setting("NOVA_TTS_MODEL",options.model);options.voice=setting("NOVA_TTS_VOICE",options.voice);options.apiKey=setting("OPENROUTER_API_KEY");options.sampleRate=number("NOVA_TTS_SAMPLE_RATE",44100,8000,192000);options.timeoutSeconds=number("NOVA_TTS_TIMEOUT_SECONDS",25,1,120);options.cacheDirectory=Utf8::toPath(setting("NOVA_TTS_CACHE_DIR","audio_output/tts"));return options;}
+SpeechOptions SpeechOptions::fromEnvironment(){SpeechOptions options;options.enabled=flag("NOVA_TTS_ENABLED",true);options.windowsFallback=lower(setting("NOVA_TTS_FALLBACK","windows"))=="windows";options.playback=flag("NOVA_TTS_PLAYBACK",true);options.cache=flag("NOVA_TTS_CACHE",true);options.narrateProgress=flag("NOVA_TTS_NARRATE_PROGRESS",true);options.cloudProgress=flag("NOVA_TTS_CLOUD_PROGRESS",false);options.endpoint=setting("NOVA_TTS_ENDPOINT",options.endpoint);options.model=setting("NOVA_TTS_MODEL",options.model);options.voice=setting("NOVA_TTS_VOICE",options.voice);options.apiKeys=openRouterKeys("TTS");options.sampleRate=number("NOVA_TTS_SAMPLE_RATE",44100,8000,192000);options.timeoutSeconds=number("NOVA_TTS_TIMEOUT_SECONDS",25,1,120);options.cacheDirectory=Utf8::toPath(setting("NOVA_TTS_CACHE_DIR","audio_output/tts"));options.graceBeforeMs=number("NOVA_SPEECH_GRACE_BEFORE_MS",5000,0,30000);options.graceAfterMs=number("NOVA_SPEECH_GRACE_AFTER_MS",5000,0,30000);return options;}
 SpeechResult SpeechClient::synthesize(const std::string& text,const std::function<bool()>& cancelled)const{
+    if(options_.apiKeys.empty()) return withKey(text,cancelled,options_.apiKey);
+    SpeechResult result;
+    for(const auto& key : options_.apiKeys){
+        result=withKey(text,cancelled,key);
+        if(result.httpStatus!=429 && result.httpStatus!=402) break;
+    }
+    return result;
+}
+SpeechResult SpeechClient::withKey(const std::string& text,const std::function<bool()>& cancelled,const std::string& key)const{
     static std::once_flag curlInitialized;std::call_once(curlInitialized,[]{curl_global_init(CURL_GLOBAL_DEFAULT);});
     SpeechResult result;if(text.empty() || text.size()>5000){result.category="invalid_input";result.message="Speech chunk must contain 1 to 5000 UTF-8 bytes";return result;}
     try{Utf8::require(text,"tts.input");}catch(...){result.category="invalid_input";return result;}
-    if(options_.apiKey.empty()){result.category="configuration";result.message="OPENROUTER_API_KEY is not configured";return result;}
+    if(key.empty()){result.category="configuration";result.message="OPENROUTER_API_KEY is not configured";return result;}
     if(cancelled && cancelled()){result.cancelled=true;result.category="cancelled";return result;}
     auto* curl=curl_easy_init();if(!curl){result.category="transport";return result;}
     const auto request=json{{"model",options_.model},{"voice",options_.voice},{"input",text},{"response_format","pcm"}}.dump();Transfer transfer;transfer.cancelled=cancelled;
-    curl_slist* headers=nullptr;headers=curl_slist_append(headers,("Authorization: Bearer "+options_.apiKey).c_str());headers=curl_slist_append(headers,"Content-Type: application/json");headers=curl_slist_append(headers,"Accept: audio/pcm");headers=curl_slist_append(headers,"X-Title: Nova Desktop TTS");
+    curl_slist* headers=nullptr;headers=curl_slist_append(headers,("Authorization: Bearer "+key).c_str());headers=curl_slist_append(headers,"Content-Type: application/json");headers=curl_slist_append(headers,"Accept: audio/pcm");headers=curl_slist_append(headers,"X-Title: Nova Desktop TTS");
     curl_easy_setopt(curl,CURLOPT_URL,options_.endpoint.c_str());curl_easy_setopt(curl,CURLOPT_HTTPHEADER,headers);curl_easy_setopt(curl,CURLOPT_POST,1L);curl_easy_setopt(curl,CURLOPT_POSTFIELDS,request.c_str());curl_easy_setopt(curl,CURLOPT_POSTFIELDSIZE,static_cast<long>(request.size()));curl_easy_setopt(curl,CURLOPT_WRITEFUNCTION,body);curl_easy_setopt(curl,CURLOPT_WRITEDATA,&transfer);curl_easy_setopt(curl,CURLOPT_HEADERFUNCTION,header);curl_easy_setopt(curl,CURLOPT_HEADERDATA,&transfer);curl_easy_setopt(curl,CURLOPT_CONNECTTIMEOUT,5L);curl_easy_setopt(curl,CURLOPT_TIMEOUT,static_cast<long>(options_.timeoutSeconds));curl_easy_setopt(curl,CURLOPT_NOPROGRESS,0L);curl_easy_setopt(curl,CURLOPT_XFERINFODATA,&transfer);
     curl_easy_setopt(curl,CURLOPT_XFERINFOFUNCTION,+[](void* data,curl_off_t,curl_off_t,curl_off_t,curl_off_t)->int{auto& request=*static_cast<Transfer*>(data);return request.cancelled && request.cancelled()?1:0;});
     const auto code=curl_easy_perform(curl);curl_easy_getinfo(curl,CURLINFO_RESPONSE_CODE,&result.httpStatus);curl_slist_free_all(headers);curl_easy_cleanup(curl);
@@ -131,19 +141,38 @@ struct SpeechOutput::Impl {
         while(true){Message message;unsigned epoch;
             {std::unique_lock lock(mutex);changed.wait(lock,[&]{return closing||!queue.empty();});if(closing)break;message=std::move(queue.front());queue.pop_front();busy=true;current=message.kind;epoch=generation.load();}
             const auto cancelled=[&]{return generation.load()!=epoch;};
+            const auto grace=[&](unsigned milliseconds){std::unique_lock lock(mutex);changed.wait_for(lock,std::chrono::milliseconds(milliseconds),[&]{return closing||cancelled();});};
+            if(options.playback)grace(options.graceBeforeMs);
             try{for(const auto& chunk:SpeechOutput::splitText(message.text)){
-                if(cancelled())break;SpeechResult result;std::filesystem::path cached;
+                if(cancelled())break;
+                // Frequent progress uses the installed voice without a provider
+                // request. Reserve paid/free-tier synthesis for user answers.
+                if(message.kind==NarrationKind::PROGRESS && !options.cloudProgress){
+                    if(options.windowsFallback && options.playback){std::string voice;if(!windowsVoice(chunk,cancelled,voice) && !fallbackReported){report("Windows progress speech unavailable; progress remains in the terminal.");fallbackReported=true;}}
+                    continue;
+                }
+                SpeechResult result;std::filesystem::path cached;
                 if(options.cache){std::filesystem::create_directories(options.cacheDirectory);cached=options.cacheDirectory/(digest(options.endpoint+options.model+options.voice+std::to_string(options.sampleRate)+chunk)+".wav");if(std::filesystem::exists(cached)){
                     std::ifstream file(cached,std::ios::binary);std::vector<char> data((std::istreambuf_iterator<char>(file)),{});
                     auto integer=[&](size_t position,unsigned count){unsigned value=0;for(unsigned i=0;i<count;++i)value|=static_cast<unsigned>(static_cast<unsigned char>(data[position+i]))<<(8*i);return value;};
                     if(data.size()>44 && std::string(data.data(),4)=="RIFF" && std::string(data.data()+36,4)=="data" && integer(4,4)+8==data.size() && integer(22,2)==1 && integer(34,2)==16){result.success=true;result.audio.sampleRate=integer(24,4);result.audio.pcm.assign(data.begin()+44,data.end());}
                 }}
-                if(!result.success && std::chrono::steady_clock::now()>=cooldown){result=client.synthesize(chunk,cancelled);if(result.retryAfterSeconds)cooldown=std::chrono::steady_clock::now()+std::chrono::seconds(result.retryAfterSeconds);if(result.success && options.cache)SpeechOutput::saveWave(cached,result.audio);}
+                if(!result.success && std::chrono::steady_clock::now()>=cooldown){result=client.synthesize(chunk,cancelled);if(!result.success && !result.cancelled){
+                    const bool configuration=result.category=="configuration" || result.category=="authentication" || result.category=="credits" || result.category=="model_unavailable" || result.category=="invalid_request";
+                    const auto delay=result.retryAfterSeconds?result.retryAfterSeconds:configuration?300U:30U;
+                    cooldown=std::chrono::steady_clock::now()+std::chrono::seconds(delay);
+                }
+                    if(result.success){
+                        report("Speech synthesized by "+options.model+" (HTTP "+std::to_string(result.httpStatus)+").");
+                        if(options.cache)SpeechOutput::saveWave(cached,result.audio);
+                    }
+                }
                 if(cancelled() || result.cancelled)break;
                 if(result.success){fallbackReported=false;if(options.playback)play(result.audio,cancelled);}
-                else if(options.windowsFallback && options.playback){std::string voice;if(!fallbackReported){report("HeyGen speech unavailable ("+(result.category.empty()?std::string("provider cooldown"):result.category)+"). Using the installed Windows female-voice fallback; text remains available.");fallbackReported=true;}if(!windowsVoice(chunk,cancelled,voice))report("Windows speech output unavailable; continuing with text.");}
+                else if(options.windowsFallback && options.playback){std::string voice;if(!fallbackReported){report(options.model+" speech unavailable ("+(result.category.empty()?std::string("provider cooldown"):result.category)+"). Using the installed Windows female-voice fallback; text remains available.");fallbackReported=true;}if(!windowsVoice(chunk,cancelled,voice))report("Windows speech output unavailable; continuing with text.");}
                 else if(!fallbackReported){report("Speech unavailable; continuing with text. "+result.message);fallbackReported=true;}
             }}catch(const std::exception& error){report(std::string("Audio output unavailable; continuing with text. ")+error.what());}
+            if(options.playback && !cancelled())grace(options.graceAfterMs);
             {std::lock_guard lock(mutex);busy=false;changed.notify_all();}
         }
 #ifdef _WIN32

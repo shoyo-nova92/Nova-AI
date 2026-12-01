@@ -35,6 +35,9 @@ ApplicationResolverResult ApplicationResolver::resolve(const std::string& applic
     // Discover installed app registration; never map user phrases to a hand-written app list.
     const std::string script="$ProgressPreference='SilentlyContinue'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); $q="+quote(application)+
         "; $all=@(Get-StartApps); $matches=@($all | Where-Object {$_.Name -eq $q -or $_.AppID -eq $q}); "
+        "if($matches.Count -eq 0 -and $q -match '^[a-z0-9_ .-]+[.]exe$'){"
+        "$q=$q.Substring(0,$q.Length-4); $matches=@($all | Where-Object {"
+        "$_.Name -eq $q -or $_.AppID -eq $q -or [IO.Path]::GetFileName($_.AppID) -eq ($q+'.exe')})}; "
         "if($matches.Count -eq 0){$matches=@($all | Where-Object {$_.Name.IndexOf($q,[StringComparison]::OrdinalIgnoreCase) -ge 0 -or $_.AppID.IndexOf($q,[StringComparison]::OrdinalIgnoreCase) -ge 0})}; "
         "$matches=@($matches | Sort-Object AppID -Unique); if($matches.Count -eq 1){"
         "$desktop=$false; $id=$matches[0].AppID; if($id.Contains('!')){try {"

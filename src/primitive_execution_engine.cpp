@@ -1,3 +1,4 @@
+#include <iostream>
 #include "filesystem_ranking.hpp"
 #include <windows.h>
 #include <winhttp.h>
@@ -29,6 +30,10 @@
 #include <ctime>
 #include "application_resolver.hpp"
 #include "connected_services.hpp"
+#include "nova_companion.hpp"
+#include "nova_companion_process.hpp"
+#include "session_journal.hpp"
+#include "runtime_control.hpp"
 
 using namespace std;
 namespace fs = std::filesystem;
@@ -38,6 +43,14 @@ ExecutionResult makeResult(const PrimitiveOperation& op, ExecutionStatus status,
     ExecutionFailureReason reason, const string& message,
     bool targetResolved = false, bool mechanismResolved = false) {
     ExecutionResult r{};
+    if(status==ExecutionStatus::SUCCESS && std::getenv("NOVA_OVERLAY_POINTER")){
+        const char* label=nullptr;
+        if(op.name=="application.launch")label="Launch requested";
+        else if(op.name=="application.focus")label="Window focused";
+        else if(op.name=="keyboard.type")label="Text entered";
+        else if(op.name=="keyboard.press")label="Shortcut sent";
+        if(label)std::cout<<"[OVERLAY_ACTION] "<<label<<std::endl;
+    }
     r.status = status;
     r.reason = reason;
     r.action = op.name;
@@ -468,6 +481,7 @@ bool moveCursorTo(int x, int y, string& error) {
         error = "Cursor position verification failed.";
         return false;
     }
+    if(std::getenv("NOVA_OVERLAY_POINTER")) std::cout<<"[OVERLAY_MOVE] "<<x<<" "<<y<<std::endl;
     return true;
 }
 
@@ -552,6 +566,10 @@ bool ensureBrowserAgent(string& error) {
 
     if (browserHttpRequest(L"GET", L"/health", {}, response, status) &&
         status == 200 && response.find("NovaBrowserAgent") != string::npos) {
+        const auto health=nlohmann::json::parse(response,nullptr,false);
+        if(!health.is_object() || health.value("protocol_version",0)!=2){
+            error="An older Nova browser helper is still running. Quit the old Nova and restart using tools/Start-Nova.ps1 so the updated session/DOM behavior is loaded.";return false;
+        }
         return true;
     }
 
@@ -622,8 +640,32 @@ bool ensureBrowserAgent(string& error) {
 }
 
 
-bool browserAgentRequest(const nlohmann::json& payload, nlohmann::json& result, string& error) {
-    if (!ensureBrowserAgent(error)) return false;
+bool browserAgentRequest(const PrimitiveOperation& operation, const nlohmann::json& payload, nlohmann::json& result, string& error) {
+    if (NovaCompanion::enabled()) {
+        nlohmann::json wire=payload;
+        if (NovaCompanion::requiresApproval(operation.name)) {
+            if (operation.companionPrepare)
+                wire={{"command","prepare"},{"action",payload}};
+            else if (!operation.companionTicket.empty())
+                wire={{"command","commit"},{"ticket",operation.companionTicket},
+                    {"timeout_ms",payload.value("timeout_ms",7000)}};
+            else {
+                error="This Brave action requires confirmation in Nova before dispatch.";
+                result={{"failure_category","confirmation_required"}};
+                return false;
+            }
+        }
+        result=NovaCompanion::process().request(std::move(wire));
+        if (result.value("success",false)) return true;
+        error=result.value("error",string("Nova Companion request failed."));
+        return false;
+    }
+    if (!NovaCompanion::legacy()) {
+        error="Browser control is disabled. Set NOVA_BROWSER_MODE=companion and restart Nova to use Brave.";
+        result={{"failure_category","browser_disabled"}};
+        return false;
+    }
+    if (!ensureBrowserAgent(error)) {result={{"failure_category","browser_session_required"}};return false;}
     string response;
     DWORD status = 0;
     if (!browserHttpRequest(L"POST", L"/command", Utf8::dump(payload,"browser.request"), response, status)) {
@@ -668,11 +710,19 @@ bool sendMouseClick(const string& button, int clickCount, string& error) {
                 to_string(GetLastError()) + ").";
             return false;
         }
+        if(std::getenv("NOVA_OVERLAY_POINTER")){
+            POINT point{};
+            if(GetCursorPos(&point)) std::cout<<"[OVERLAY_CLICK] "<<point.x<<" "<<point.y<<std::endl;
+        }
         if (i + 1 < clickCount) Sleep(GetDoubleClickTime() / 2);
     }
     return true;
 }
 
+}
+
+std::string NovaCompanion::start() {
+    return enabled() ? process().start() : std::string{};
 }
 
 ExecutionResult PrimitiveExecutionEngine::execute(const PrimitiveOperation& op) {
@@ -689,6 +739,9 @@ ExecutionResult PrimitiveExecutionEngine::executeValidated(const PrimitiveOperat
     if (!op.resolved)
         return makeResult(op, ExecutionStatus::NOT_EXECUTED, ExecutionFailureReason::INVALID_PLAN,
             "Primitive operation is unresolved.");
+
+    if (NovaCompanion::enabled() && op.name=="browser.download")
+        return fail(op,ExecutionFailureReason::UNSUPPORTED_ACTION,"Nova Companion does not control browser downloads. Use Brave directly.");
 
     if(op.name=="connection.sources" || op.name=="clock.now" || op.name=="notion.read" || op.name=="notion.children" || op.name=="notion.query" || op.name=="voice.call"){
         nlohmann::json facts;
@@ -973,6 +1026,35 @@ ExecutionResult PrimitiveExecutionEngine::executeValidated(const PrimitiveOperat
     }
 
     
+    if (op.name=="browser.ocr") {
+        if (!NovaCompanion::enabled())
+            return fail(op,ExecutionFailureReason::UNSUPPORTED_ACTION,"Visual OCR requires Nova Companion.");
+        nlohmann::json response;
+        string error;
+        if (!browserAgentRequest(op,{{"command","ocr"},{"query",op.parameters.query},{"quick",op.parameters.refresh=="true"}},response,error)) {
+            auto failed=fail(op,ExecutionFailureReason::EXECUTION_ERROR,error);
+            failed.failureCategory=response.value("failure_category",string("ocr_unavailable"));
+            return failed;
+        }
+        auto observed=makeResult(op,ExecutionStatus::SUCCESS,ExecutionFailureReason::NONE,response.value("message",string{}),true,true);
+        observed.factsJson=Utf8::dump(response,"browser.ocr");
+        return observed;
+    }
+
+    if (op.name == "browser.read_tab_url") {
+        if (!NovaCompanion::enabled())
+            return fail(op, ExecutionFailureReason::UNSUPPORTED_ACTION, "Reading a tab address requires Nova Companion.");
+        nlohmann::json response;
+        std::string error;
+        if (!browserAgentRequest(op, {{"command","read_tab_url"},{"target",op.parameters.target}}, response, error)) {
+            auto failed=fail(op,ExecutionFailureReason::EXECUTION_ERROR,"Could not read the tab address: "+error);
+            failed.failureCategory=response.value("failure_category",std::string("browser_unavailable"));
+            return failed;
+        }
+        auto result=makeResult(op,ExecutionStatus::SUCCESS,ExecutionFailureReason::NONE,"Observed the requested tab address.",true,true);
+        result.factsJson=Utf8::dump(response,"browser.tab_url");
+        return result;
+    }
     if (op.name == "browser.hover" || op.name == "browser.observe" || op.name == "browser.click" || op.name == "browser.type" || op.name=="browser.download" || op.name=="browser.tabs" || op.name=="browser.select_tab" || op.name=="browser.scroll" || op.name=="browser.press") {
         nlohmann::json request;
         if (op.name == "browser.observe") {
@@ -1009,10 +1091,15 @@ ExecutionResult PrimitiveExecutionEngine::executeValidated(const PrimitiveOperat
         }
         nlohmann::json response;
         string error;
-        if (!browserAgentRequest(request, response, error)) {
+        if (!browserAgentRequest(op, request, response, error)) {
             auto failed = fail(op, ExecutionFailureReason::EXECUTION_ERROR, "Browser control failed: " + error);
             failed.failureCategory = response.value("failure_category", string("browser_unavailable"));
             return failed;
+        }
+        if (NovaCompanion::enabled() && op.companionPrepare) {
+            auto prepared=makeResult(op,ExecutionStatus::SUCCESS,ExecutionFailureReason::NONE,"Browser action prepared for review.");
+            prepared.factsJson=Utf8::dump(response,"companion.prepare");
+            return prepared;
         }
         string message = response.value("message", string("Browser operation completed."));
         // Preserve wire data separately from concise terminal/planner diagnostics.
@@ -1066,10 +1153,15 @@ ExecutionResult PrimitiveExecutionEngine::executeValidated(const PrimitiveOperat
         if (navigating) request["url"] = op.parameters.url;
         nlohmann::json response;
         string error;
-        if (!browserAgentRequest(request, response, error)) {
+        if (!browserAgentRequest(op, request, response, error)) {
             auto failed = fail(op, ExecutionFailureReason::EXECUTION_ERROR, "Browser control failed: " + error);
             failed.failureCategory = response.value("failure_category", string("browser_unavailable"));
             return failed;
+        }
+        if (NovaCompanion::enabled() && op.companionPrepare) {
+            auto prepared=makeResult(op,ExecutionStatus::SUCCESS,ExecutionFailureReason::NONE,"Browser navigation prepared for review.");
+            prepared.factsJson=Utf8::dump(response,"companion.prepare");
+            return prepared;
         }
         const string currentUrl = response.value("url", string("unknown URL"));
         const string title = response.value("title", string{});
@@ -1085,9 +1177,11 @@ ExecutionResult PrimitiveExecutionEngine::executeValidated(const PrimitiveOperat
             ? " Visible selector confirmed: " + op.parameters.selector + "." : string{};
         const string message = (navigating ? "Navigated to " : "DOM readiness confirmed at ") +
             currentUrl + (title.empty() ? string{} : " (" + title + ")") +
-            ". Readiness condition '" + condition + "' satisfied." + domSummary + selectorSummary;
-        return makeResult(op, ExecutionStatus::SUCCESS, ExecutionFailureReason::NONE,
+            ". Readiness condition '" + response.value("readiness_observed",condition) + "' satisfied." + domSummary + selectorSummary;
+        auto navigated=makeResult(op, ExecutionStatus::SUCCESS, ExecutionFailureReason::NONE,
             message, true, true);
+        navigated.browserData=Utf8::dump(response,"browser.response");
+        return navigated;
     }
 
     if(op.type==PrimitiveOperationType::SHELL_OBSERVE && op.name=="shell.observe") {
@@ -1106,7 +1200,31 @@ ExecutionResult PrimitiveExecutionEngine::executeValidated(const PrimitiveOperat
         const auto executable=op.parameters.application.empty()?string{}:appExeFromName(op.parameters.application);
         if(!op.parameters.application.empty() && executable.empty())return fail(op,ExecutionFailureReason::TARGET_NOT_FOUND,"No uniquely observed executable matches application.observe scope.",false);
         auto observed=makeResult(op,ExecutionStatus::SUCCESS,ExecutionFailureReason::NONE,"Scoped application/window observation completed; only observed associations are evidence.",true,true);
-        observed.factsJson=Utf8::dump(ApplicationObservation::observe(pid,executable,target,window),"application.observe");return observed;
+        auto facts=ApplicationObservation::observe(pid,executable,target,window);
+        if(!op.parameters.query.empty()){
+            auto& matches=facts["matching_controls"]=nlohmann::json::array();
+            for(const auto& row:facts.at("windows")){
+                if(!row.value("foreground",false))continue;
+                const auto handle=row.at("window_handle").get<string>();
+                for(const auto mode:{""," -Ocr"}){
+                    const string command="powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File tools/Find-NovaDesktopControl.ps1 -Window "+handle+mode;
+                    FILE* pipe=_popen(command.c_str(),"rb");
+                    if(!pipe)continue;
+                    string output;char buf[4096];size_t count;
+                    while((count=fread(buf,1,sizeof(buf),pipe))>0)output.append(buf,count);
+                    if(_pclose(pipe)!=0)continue;
+                    auto controls=nlohmann::json::parse(output,nullptr,false);
+                    if(!controls.is_array())continue;
+                    for(auto control:controls){
+                        if(lower(control.value("text",string{})).find(lower(op.parameters.query))==string::npos)continue;
+                        control["window_handle"]=handle;matches.push_back(control);
+                        if(matches.size()>=30)break;
+                    }
+                    if(!matches.empty())break;
+                }
+            }
+        }
+        observed.factsJson=Utf8::dump(facts,"application.observe");return observed;
     }
     if (op.type == PrimitiveOperationType::APPLICATION_LAUNCH &&
         op.name == "application.launch") {
@@ -1377,6 +1495,115 @@ ExecutionResult PrimitiveExecutionEngine::executeValidated(const PrimitiveOperat
     }
 
 
+    if (op.name=="mouse.drag" || op.name=="window.capture") {
+        int x=0,y=0,endX=0,endY=0;
+        HWND window=nullptr;
+        try {
+            size_t used=0;
+            const auto handle=std::stoull(op.parameters.windowHandle,&used);
+            if (used==op.parameters.windowHandle.size()) window=reinterpret_cast<HWND>(static_cast<uintptr_t>(handle));
+        } catch (const std::exception&) {}
+        const bool pick=op.name=="window.capture" && op.parameters.x.empty() && op.parameters.y.empty() &&
+            op.parameters.endX.empty() && op.parameters.endY.empty();
+        if (!IsWindow(window) || (!pick && (!parseCoordinate(op.parameters.x,x) || !parseCoordinate(op.parameters.y,y) ||
+            !parseCoordinate(op.parameters.endX,endX) || !parseCoordinate(op.parameters.endY,endY))))
+            return fail(op,ExecutionFailureReason::INVALID_PLAN,"Use an observed window and four valid screen coordinates.",false);
+        if (op.name=="mouse.drag") {
+            const auto overTarget=[&](POINT point) {
+                return !RuntimeControl::isPauseRequested() && GetForegroundWindow()==window &&
+                    GetAncestor(WindowFromPoint(point),GA_ROOT)==window;
+            };
+            for (int i=0;i<=20;++i) {
+                if (!overTarget({x+(endX-x)*i/20,y+(endY-y)*i/20}))
+                    return fail(op,ExecutionFailureReason::TARGET_NOT_FOUND,"The drag must stay inside the observed foreground window.",false);
+            }
+            std::string error;
+            const auto button=[](DWORD flag) {
+                INPUT input{};input.type=INPUT_MOUSE;input.mi.dwFlags=flag;
+                return SendInput(1,&input,sizeof(input))==1;
+            };
+            if ((GetAsyncKeyState(VK_LBUTTON)&0x8000) || !moveCursorTo(x,y,error) ||
+                !overTarget({x,y}) || !button(MOUSEEVENTF_LEFTDOWN))
+                return fail(op,ExecutionFailureReason::EXECUTION_ERROR,"The drag could not acquire its starting point.");
+            bool moved=true;
+            for (int i=1;i<=20;++i) {
+                POINT point{x+(endX-x)*i/20,y+(endY-y)*i/20};
+                if (!overTarget(point) || !moveCursorTo(point.x,point.y,error)) {moved=false;break;}
+                Sleep(12);
+            }
+            const bool released=button(MOUSEEVENTF_LEFTUP);
+            if (!moved || !released) return fail(op,ExecutionFailureReason::EXECUTION_ERROR,
+                released?"Drag interrupted. Mouse release was sent.":"Windows did not accept the mouse release.");
+            return makeResult(op,ExecutionStatus::SUCCESS,ExecutionFailureReason::NONE,"Dragged and released within the target window.",true,true);
+        }
+        RECT bounds{};
+        if (!GetWindowRect(window,&bounds) || !IsWindowVisible(window) || IsIconic(window))
+            return fail(op,ExecutionFailureReason::TARGET_NOT_FOUND,"The observed window is unavailable.");
+        if (pick) {
+            const auto command=std::string(".venv-win\\Scripts\\python.exe python\\nova_region_capture.py --bounds ")+
+                to_string(bounds.left)+" "+to_string(bounds.top)+" "+to_string(bounds.right)+" "+to_string(bounds.bottom);
+            FILE* pipe=_popen(command.c_str(),"r");
+            if (!pipe) return fail(op,ExecutionFailureReason::EXECUTION_ERROR,"Could not start the region selector.");
+            char line[512]{};
+            const bool gotLine=fgets(line,sizeof(line),pipe)!=nullptr;
+            if (_pclose(pipe)!=0 || !gotLine || RuntimeControl::isPauseRequested())
+                return fail(op,ExecutionFailureReason::EXECUTION_ERROR,"Region selection ended without a capture.");
+            const auto region=nlohmann::json::parse(line);
+            x=region.at("left");y=region.at("top");endX=region.at("right");endY=region.at("bottom");
+            RECT current{};
+            if (!GetWindowRect(window,&current) || !EqualRect(&bounds,&current))
+                return fail(op,ExecutionFailureReason::TARGET_NOT_FOUND,"The window moved during selection. Observe again.");
+        }
+        if (x<bounds.left || y<bounds.top || endX>bounds.right || endY>bounds.bottom || x>=endX || y>=endY)
+            return fail(op,ExecutionFailureReason::INVALID_PLAN,"The capture region must fit within the observed visible window.",false);
+        const int fullWidth=bounds.right-bounds.left, fullHeight=bounds.bottom-bounds.top;
+        if (static_cast<long long>(fullWidth)*fullHeight>16000000)
+            return fail(op,ExecutionFailureReason::INVALID_PLAN,"The window exceeds the capture size limit.",false);
+        const int width=endX-x,height=endY-y;
+        BITMAPINFO info{};
+        info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
+        info.bmiHeader.biWidth=fullWidth;
+        info.bmiHeader.biHeight=-fullHeight;
+        info.bmiHeader.biPlanes=1;
+        info.bmiHeader.biBitCount=32;
+        HDC dc=CreateCompatibleDC(nullptr);
+        void* pixels=nullptr;
+        HBITMAP bitmap=dc?CreateDIBSection(dc,&info,DIB_RGB_COLORS,&pixels,nullptr,0):nullptr;
+        HGDIOBJ previous=bitmap?SelectObject(dc,bitmap):nullptr;
+        const bool rendered=previous && previous!=HGDI_ERROR && PrintWindow(window,dc,2);
+        std::vector<char> crop;
+        if (rendered) {
+            crop.resize(static_cast<size_t>(width)*height*4);
+            for (int row=0;row<height;++row) {
+                const auto source=(static_cast<size_t>(y-bounds.top+row)*fullWidth+x-bounds.left)*4;
+                std::memcpy(crop.data()+static_cast<size_t>(row)*width*4,static_cast<const char*>(pixels)+source,width*4);
+            }
+        }
+        if (previous && previous!=HGDI_ERROR) SelectObject(dc,previous);
+        if (bitmap) DeleteObject(bitmap);
+        if (dc) DeleteDC(dc);
+        if (!rendered || RuntimeControl::isPauseRequested())
+            return fail(op,ExecutionFailureReason::EXECUTION_ERROR,"Could not render the requested window region.");
+        const auto directory=SessionJournal::create();
+        const auto path=directory/"capture.bmp";
+        BITMAPFILEHEADER header{};
+        header.bfType=0x4d42;
+        header.bfOffBits=sizeof(header)+sizeof(info.bmiHeader);
+        header.bfSize=header.bfOffBits+static_cast<DWORD>(crop.size());
+        info.bmiHeader.biWidth=width;
+        info.bmiHeader.biHeight=-height;
+        std::ofstream output(path,std::ios::binary);
+        output.write(reinterpret_cast<const char*>(&header),sizeof(header));
+        output.write(reinterpret_cast<const char*>(&info.bmiHeader),sizeof(info.bmiHeader));
+        output.write(crop.data(),crop.size());
+        output.close();
+        if (!output) return fail(op,ExecutionFailureReason::EXECUTION_ERROR,"Could not save the captured region.");
+        auto result=makeResult(op,ExecutionStatus::SUCCESS,ExecutionFailureReason::NONE,"Saved the requested window region.",true,true);
+        result.resolvedPath=Utf8::path(path);
+        result.factsJson=nlohmann::json{{"path",result.resolvedPath},{"width",width},{"height",height}}.dump();
+        return result;
+    }
+
     if (op.type == PrimitiveOperationType::MOUSE_MOVE && op.name == "mouse.move") {
         int x = 0, y = 0;
         if (!parseCoordinate(op.parameters.x, x) || !parseCoordinate(op.parameters.y, y))
@@ -1408,6 +1635,12 @@ ExecutionResult PrimitiveExecutionEngine::executeValidated(const PrimitiveOperat
         if (!moveCursorTo(x, y, error))
             return fail(op, ExecutionFailureReason::EXECUTION_ERROR, error);
         Sleep(40);
+        if(!op.parameters.windowHandle.empty()){
+            HWND foreground=GetForegroundWindow();
+            if(std::to_string(reinterpret_cast<uintptr_t>(foreground))!=op.parameters.windowHandle ||
+               GetAncestor(WindowFromPoint(POINT{x,y}),GA_ROOT)!=foreground)
+                return fail(op,ExecutionFailureReason::TARGET_NOT_FOUND,"Desktop control is covered or its window lost focus. Observe again.",false);
+        }
         if (!sendMouseClick(button, clickCount, error))
             return fail(op, ExecutionFailureReason::EXECUTION_ERROR, error);
         return makeResult(op, ExecutionStatus::SUCCESS, ExecutionFailureReason::NONE,

@@ -15,7 +15,7 @@ inline json snapshot(const std::string& raw) {
         return parsed;
     } catch (...) { return json::object(); }
 }
-inline json project(const json& source, bool withIds) {
+inline json project(const json& source, bool withIds, std::size_t maxBytes=24000) {
     json out = json::object();
     for (const char* key : {"url", "title", "page_kind", "ready_state", "auth_required", "browser_ready"})
         if (source.contains(key)) {
@@ -26,7 +26,10 @@ inline json project(const json& source, bool withIds) {
         out["visible_text"] = Utf8::truncate(source["visible_text"].get<std::string>(), 8000, "browser.visible_text");
     if (source.contains("readable_text") && source["readable_text"].is_string())
         out["readable_text"] = Utf8::truncate(source["readable_text"].get<std::string>(),8000,"browser.readable_text");
-    for (const char* key : {"dialogs", "regions", "downloads", "tabs", "session_mode", "effects"})
+    for (const char* key : {"dialogs", "regions", "downloads", "tabs", "session_mode", "effects",
+        "active_tab_id","frames","frames_limited","observation_truncated","matched_count","offset","has_more","next_offset","scroll","status_notices","availability_text"})
+        if (source.contains(key)) out[key] = source[key];
+    if (withIds) for (const char* key : {"observation_query", "observation_role", "matched_role_count", "link_destination_count", "scan_limited"})
         if (source.contains(key)) out[key] = source[key];
     if (!withIds && out.contains("downloads") && out["downloads"].is_array()) {
         json completed=json::array();
@@ -37,7 +40,7 @@ inline json project(const json& source, bool withIds) {
     }
     auto element = [&](const json& item) {
         json e = json::object();
-        for (const char* key : {"role", "accessible_name", "label", "text", "value", "editable", "enabled", "visible", "focused", "present", "href", "download", "blocked", "row_context", "region_context", "checked", "expanded", "has_popup"})
+        for (const char* key : {"role", "accessible_name", "label", "text", "value", "editable", "enabled", "visible", "focused", "present", "href", "download", "blocked", "row_context", "region_context", "checked", "expanded", "has_popup", "frame", "selected", "viewport_bounds"})
             if (item.contains(key)) {
                 e[key] = item[key];
                 if (e[key].is_string()) e[key] = Utf8::truncate(e[key].get<std::string>(), 512, std::string("browser.element.")+key);
@@ -49,17 +52,19 @@ inline json project(const json& source, bool withIds) {
     if (source.contains("focus") && source["focus"].is_object()) out["focus"] = element(source["focus"]);
     out["elements"] = json::array();
     if (source.contains("elements") && source["elements"].is_array()) {
-        // Put focused and editable controls first; retain only actionable semantics.
         auto elements = source["elements"].get<std::vector<json>>();
-        std::stable_sort(elements.begin(), elements.end(), [](const json& a, const json& b) {
-            auto rank = [](const json& e) { return e.value("focused", false) ? 2 : e.value("editable", false) ? 1 : 0; };
-            return rank(a) > rank(b);
-        });
+        const auto wantedRole = withIds ? source.value("observation_role", std::string{}) : std::string{};
+        const auto rank = [&](const json& element) {
+            const int focusRank = element.value("focused", false) ? 2 : element.value("editable", false) ? 1 : 0;
+            if (wantedRole.empty() || element.value("role", std::string{}) != wantedRole) return focusRank;
+            return focusRank + (wantedRole == "link" && !element.value("href", std::string{}).empty() ? 6 : 3);
+        };
+        std::stable_sort(elements.begin(), elements.end(), [&](const json& a, const json& b) {return rank(a) > rank(b);});
         for (const auto& item : elements) {
             auto e = element(item);
             if (!withIds) e.erase("focused");
             if (out["elements"].size() >= 48) break;
-            if (Utf8::dump(out,"browser").size() + Utf8::dump(e,"browser.element").size() > 24000) break;
+            if (Utf8::dump(out,"browser").size() + Utf8::dump(e,"browser.element").size() > maxBytes) break;
             out["elements"].push_back(std::move(e));
         }
     }

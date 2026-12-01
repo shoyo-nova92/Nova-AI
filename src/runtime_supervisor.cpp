@@ -1,5 +1,6 @@
 #include "runtime_supervisor.hpp"
 #include "branch3_runtime.hpp"
+#include "session_commands.hpp"
 #include <cctype>
 #include <iostream>
 #include <string>
@@ -15,7 +16,16 @@ SupervisorAction RuntimeSupervisor::control(char key) {
 }
 void RuntimeSupervisor::handleOutcome(const TaskResult& result, std::ostream& output) const {
     if(narration_)try{
-        if(const auto question=runtime_.pendingUserDecision())narration_(question->intent,NarrationKind::QUESTION);
+        if (!result.spokenAnswer.empty())
+            narration_(result.spokenAnswer,NarrationKind::REPLY);
+        else if(const auto question=runtime_.pendingUserDecision()){
+            std::string line=question->intent;
+            if(question->reason=="STRATEGY_GUIDANCE" && line.starts_with("Goal:"))
+                line="I could use a hand here. What do you see in Brave?";
+            else if(question->reason=="BROWSER_SESSION_REQUIRED" && line.find("disconnected")!=std::string::npos)
+                line="I lost my connection to Brave. Could you reconnect Nova Companion?";
+            narration_(line,NarrationKind::QUESTION);
+        }
         else if(!result.answer.empty())narration_(result.answer,NarrationKind::REPLY);
         else if(!result.message.empty())narration_(result.message,result.outcome==RuntimeOutcome::NEEDS_USER?NarrationKind::QUESTION:NarrationKind::REPLY);
     }catch(...){/* Text remains available even if narration is unavailable. */}
@@ -23,6 +33,7 @@ void RuntimeSupervisor::handleOutcome(const TaskResult& result, std::ostream& ou
     if(!result.effects.empty())output << "Assurance: " << assuranceName(result.effectAssurance) << "\n";
     output << "Cause: " << causeName(result.cause) << "\n";
     if (result.outcome == RuntimeOutcome::COMPLETED) output << "Task completed.\n";
+    else if(result.outcome==RuntimeOutcome::PARTIAL_SUCCESS)output << "Partial result. Verified findings and remaining limitations are listed below.\n";
     else if (result.outcome == RuntimeOutcome::NEEDS_USER) output << "I need your input before I can continue.\n";
     else if(result.cause==RuntimeCause::INVALID_PLAN && !runtime_.controls().guidance && !runtime_.controls().answer)output << "Task could not be prepared as a valid executable workflow.\n";
     else output << "Task paused.\n";
@@ -45,7 +56,7 @@ void RuntimeSupervisor::handleOutcome(const TaskResult& result, std::ostream& ou
                 output << "[" << i+1 << "] Use " << row.value("name",std::string{}) << " — " << row.value("path",std::string{}) << " (score=" << row.value("match_score",0.0) << ")\n";
             }
             if(!pending->candidates.empty())output << "[O] Show matches  [S] Search again  ";
-            output << (pending->reason=="STRATEGY_GUIDANCE"?"[A] Provide a clue or alternative method  ":"[A] Answer  ");
+            output << (pending->reason=="STRATEGY_GUIDANCE"?"Type your guidance or press [A] to answer  ":"[A] Answer  ");
         }
         if(available.guidance)output << "[A] Provide a clue or alternative method  ";
         if(available.reobserve)output << "[C] Re-observe and continue  ";
@@ -55,10 +66,16 @@ void RuntimeSupervisor::handleOutcome(const TaskResult& result, std::ostream& ou
 SupervisorAction RuntimeSupervisor::readControl(std::istream& input, std::ostream& output, const TaskResult& result) {
     handleOutcome(result, output);
     std::string line;
+    const auto resetRequested = [&] {
+        const auto reset = SessionCommands::reset(line);
+        nextGoal_ = reset.nextGoal;
+        return reset.requested;
+    };
     while (std::getline(input, line)) {
+        if (resetRequested()) return SupervisorAction::RESET;
         if(const auto pending=runtime_.pendingUserDecision()) {
-            if(pending->reason=="USER_PAUSE" && (line=="C" || line=="c")){questionId_=pending->questionId;answer_="continue";return SupervisorAction::ANSWER;}
-            if(line=="A" || line=="a") {output << "Your answer: ";if(!std::getline(input,line))return control('Q');}
+            if((pending->reason=="USER_PAUSE" || pending->reason=="STRATEGY_GUIDANCE") && (line=="C" || line=="c")){questionId_=pending->questionId;answer_="continue";return SupervisorAction::ANSWER;}
+            if(line=="A" || line=="a") {output << "Your answer: ";if(!std::getline(input,line))return control('Q');if(resetRequested())return SupervisorAction::RESET;}
             else if(line=="V" || line=="v" || line=="Q" || line=="q")return control(line[0]);
             else if((line=="R" || line=="r") && (result.outcome==RuntimeOutcome::EXTERNAL_UNAVAILABLE || result.outcome==RuntimeOutcome::RETRYABLE))return control('R');
             else if(line=="C" || line=="c" || line=="R" || line=="r") {output << "Answer the active question, or choose V or Q.\n";continue;}
@@ -68,7 +85,7 @@ SupervisorAction RuntimeSupervisor::readControl(std::istream& input, std::ostrea
             const bool promptAnswer=line=="A" || line=="a";
             const auto revised=runtime_.requestGuidance();
             if(const auto pending=runtime_.pendingUserDecision()) {
-                if(promptAnswer){output << pending->intent << "\nYour guidance: ";if(!std::getline(input,line))return control('Q');}
+                if(promptAnswer){output << pending->intent << "\nYour guidance: ";if(!std::getline(input,line))return control('Q');if(resetRequested())return SupervisorAction::RESET;}
                 questionId_=pending->questionId;answer_=line;return SupervisorAction::ANSWER;
             }
             output << revised.message << "\n";continue;

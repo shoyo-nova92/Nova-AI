@@ -238,7 +238,14 @@ Branch3Runtime::Branch3Runtime():executor_([](const PrimitiveOperation& op){retu
     answerInterpreter_=[](const std::string& system,const std::string& user){return LLMClient{}.generate(system,user,"planner");};
     recoverySink_=[](const json& record){if(!StrategyRecovery::append("logs/recovery-episodes.jsonl",record))throw std::runtime_error("Recovery log unavailable");};
     adaptive_=std::make_unique<AdaptiveRuntime>(
-        [](const std::string& system,const std::string& user){return LLMClient{}.generate(system,user,"decomposer");},
+        [](const std::string& system,const std::string& user){
+            // The adaptive planner can split/revise this semantic root itself.
+            // Avoid paying for a separate provisional checklist on every request.
+            const auto* separate=std::getenv("NOVA_SEPARATE_DECOMPOSER");
+            if(separate && std::string(separate)=="1")return LLMClient{}.generate(system,user,"decomposer");
+            const auto request=json::parse(user);
+            return LLMResponse{true,json{{"steps",json::array({{{"id","goal"},{"description",request.at("USER_GOAL")},{"depends_on",json::array()},{"success_criteria","The complete user request is fulfilled using observed evidence"}}})}}.dump(),"Adaptive planner owns decomposition"};
+        },
         [](const std::string& system,const std::string& user){return LLMClient{}.generate(system,user,"planner");},executor_);
     adaptive_->setEventSink([this](const std::string& event){if(eventSink_)eventSink_(event);});
 }

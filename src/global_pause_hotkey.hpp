@@ -14,23 +14,29 @@ class GlobalPauseHotkey {
     DWORD threadId_=0;
 public:
     explicit GlobalPauseHotkey(std::function<void()> onPause={}){
-        std::promise<DWORD> ready;auto result=ready.get_future();
+        std::promise<std::pair<DWORD,bool>> ready;auto result=ready.get_future();
         thread_=std::thread([signal=std::move(ready),onPause=std::move(onPause)]()mutable{
             MSG message{};PeekMessageW(&message,nullptr,0,0,PM_NOREMOVE);
-            if(!RegisterHotKey(nullptr,1,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,'P')){signal.set_value(0);return;}
-            signal.set_value(GetCurrentThreadId());
+            constexpr UINT modifiers=MOD_CONTROL|MOD_ALT|MOD_NOREPEAT;
+            const bool primary=RegisterHotKey(nullptr,1,modifiers,'P');
+            if(!primary && !RegisterHotKey(nullptr,1,modifiers|MOD_SHIFT,'P')){
+                signal.set_value({0,false});
+                return;
+            }
+            signal.set_value({GetCurrentThreadId(),primary});
             while(GetMessageW(&message,nullptr,0,0)>0)if(message.message==WM_HOTKEY){
                 if(onPause)onPause();
                 if(RuntimeControl::active()){
-                    RuntimeControl::requestPause();
+                    RuntimeControl::requestPause(RuntimeControl::PauseSource::HOTKEY);
                     std::cout<<"\n[PAUSE_REQUESTED] Cancelling model thinking. An action already dispatched will settle before guidance input.\n";
                 }
             }
             UnregisterHotKey(nullptr,1);
         });
-        threadId_=result.get();
-        if(threadId_)std::cout<<"[CONTROL] Ctrl+Alt+P pauses Nova from the browser or terminal.\n";
-        else std::cout<<"[CONTROL] Ctrl+Alt+P is unavailable (shortcut registration failed).\n";
+        const auto [threadId,primary]=result.get();
+        threadId_=threadId;
+        if(threadId_)std::cout<<"[CONTROL] "<<(primary?"Ctrl+Alt+P":"Ctrl+Alt+Shift+P")<<" pauses Nova.\n";
+        else std::cout<<"[CONTROL] Pause shortcuts are unavailable (registration failed for Ctrl+Alt+P and Ctrl+Alt+Shift+P).\n";
     }
     ~GlobalPauseHotkey(){if(threadId_)PostThreadMessageW(threadId_,WM_QUIT,0,0);if(thread_.joinable())thread_.join();}
     bool available()const{return threadId_!=0;}

@@ -11,10 +11,10 @@ struct PrimitiveParameters {
     // Keyboard-specific
     string key, modifiers, repeatCount;
     // Mouse-specific
-    string x, y, button, clickCount;
+    string x, y, endX, endY, button, clickCount;
     // Browser automation
     string url, readyCondition, selector, timeoutMs;
     string role, text, elementId, submit, offset;
     string processId, windowHandle;
-    string requestId, confirmation;
+    string requestId, confirmation, refresh;
 };

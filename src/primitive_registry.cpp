@@ -34,9 +34,9 @@ const unordered_map<string, PrimitiveDefinition> REGISTRY = {
   s(R::NOT_APPLICABLE,R::NOT_APPLICABLE,R::NOT_APPLICABLE,R::NOT_APPLICABLE,R::NOT_APPLICABLE,{}),{o("sources","object","Configured source references and connection readiness.")})},
  {"clock.now", d(PrimitiveOperationType::CLOCK_NOW,
   "Observe current date/time in the configured IANA timezone, UTC time and actual UTC offset (including DST). Use the user's local date for today; do not hardcode a date or assume UTC is local. Missing or invalid timezone configuration is an error, never a host-local guess.","clock",
-  s(R::NOT_APPLICABLE,R::NOT_APPLICABLE,R::NOT_APPLICABLE,R::NOT_APPLICABLE,R::NOT_APPLICABLE,{}),{o("local_date","date","Current host-local date with UTC offset and UTC timestamp.")})},
+  s(R::NOT_APPLICABLE,R::NOT_APPLICABLE,R::NOT_APPLICABLE,R::NOT_APPLICABLE,R::NOT_APPLICABLE,{p("refresh",T::BOOLEAN,R::OPTIONAL,"Force fresh precise time when required by the task; otherwise reuse same-day evidence up to five minutes.")}),{o("local_date","date","Current host-local date with UTC offset and UTC timestamp.")})},
  {"notion.read", d(PrimitiveOperationType::NOTION_READ,
-  "Read one observed Notion page/database/data source/block by UUID or URL. Inspect schema, status groups and data_sources before queries. Requires NOTION_API_KEY and page sharing; this is read-only. Preserve properties, completion facts and dates for semantic interpretation.","notion",
+  "Read one observed Notion page/database/data source/block by UUID or URL. Page reads include page_content with the first page of body blocks; metadata properties alone are not body content. Follow relevant nested has_children blocks and pagination using notion.children. Inspect schema, status groups and data_sources before queries. Requires NOTION_API_KEY and page sharing; read-only.","notion",
   s(R::NOT_APPLICABLE,R::NOT_APPLICABLE,R::NOT_APPLICABLE,R::REQUIRED,R::NOT_APPLICABLE,{
    p("target",T::STRING,R::REQUIRED,"Observed Notion UUID or user-provided Notion URL."),p("query",T::ENUM,R::OPTIONAL,"Resource kind hint; omit or use auto to discover from provider metadata. A page URL can identify a database.",{"auto","page","database","data_source","block"})}),{o("data","object","Exact provider metadata and schema.")})},
  {"notion.children", d(PrimitiveOperationType::NOTION_CHILDREN,
@@ -44,7 +44,7 @@ const unordered_map<string, PrimitiveDefinition> REGISTRY = {
   s(R::NOT_APPLICABLE,R::NOT_APPLICABLE,R::NOT_APPLICABLE,R::REQUIRED,R::NOT_APPLICABLE,{
    p("target",T::STRING,R::REQUIRED,"Observed block/page UUID or URL."),p("offset",T::STRING,R::OPTIONAL,"Provider next_cursor from the previous result; omit for first page.")}),{o("data","object","Results, has_more and next_cursor exactly as returned by Notion.")})},
  {"notion.query", d(PrimitiveOperationType::NOTION_QUERY,
-  "Read one page of records from an observed Notion data source. Interpret dates, recurrence, status groups and checkboxes semantically from its schema/content; never assume a field is called Date or Done. Deduplicate linked views by canonical data source/record ID. Use local dates for the requested day. Follow has_more/next_cursor.","notion",
+  "Read one page of records from an observed Notion data source. Prefer server-side date filters using the observed schema and local date over downloading all records. Interpret dates, recurrence, status groups and checkboxes semantically; never assume a field is called Date or Done. Daily-log record bodies may require notion.read/notion.children to find their to-dos. Deduplicate by canonical data source/record ID. Follow has_more/next_cursor.","notion",
   s(R::NOT_APPLICABLE,R::NOT_APPLICABLE,R::NOT_APPLICABLE,R::REQUIRED,R::OPTIONAL,{
    p("target",T::STRING,R::REQUIRED,"Observed data source UUID, not a saved view or parent database ID."),p("content",T::TEXT,R::OPTIONAL,"JSON object containing optional filter and sorts, using the observed property schema; omit to inspect records unfiltered."),p("offset",T::STRING,R::OPTIONAL,"Exact next_cursor returned by Notion.")}),{o("data","object","Records with original properties, dates, status, pagination and source identity.")})},
  {"voice.call", d(PrimitiveOperationType::VOICE_CALL,
@@ -56,10 +56,15 @@ const unordered_map<string, PrimitiveDefinition> REGISTRY = {
   s(R::NOT_APPLICABLE,R::NOT_APPLICABLE,R::NOT_APPLICABLE,R::NOT_APPLICABLE,R::NOT_APPLICABLE,{}),
   {o("environment","object","Local title-free environment inventory.")})},
  {"browser.tabs", d(PrimitiveOperationType::BROWSER_TABS,
-  "List connected browser tabs. Optional target filters URLs/titles locally; unfiltered output exposes origins only. Shows attached versus isolated session honestly.", "browser_control",
+  "List existing tabs in the configured browser session. Nova Companion lists only Brave tabs on explicitly granted sites and reports their origin, title and tab ID. Optional target filters locally. No automatic fallback to another browser.", "browser_control",
   s(R::NOT_APPLICABLE,R::NOT_APPLICABLE,R::NOT_APPLICABLE,R::OPTIONAL,R::NOT_APPLICABLE,{
    p("target",T::STRING,R::OPTIONAL,"Optional relevant URL/domain/title substring to filter locally.")}),
   {o("tabs","array","Observed tab identifiers and relevant matching tabs.")})},
+ {"browser.read_tab_url", d(PrimitiveOperationType::BROWSER_READ_TAB_URL,
+  "Read an explicitly requested address from the selected granted Brave tab or a tab ID from browser.tabs. Returns the origin and public path without query or fragment. Carry the observed URL into browser.type when transferring it between tabs.", "browser_control",
+  s(R::NOT_APPLICABLE,R::NOT_APPLICABLE,R::NOT_APPLICABLE,R::OPTIONAL,R::NOT_APPLICABLE,{
+   p("target",T::STRING,R::OPTIONAL,"Exact observed tab ID, or omit for the selected tab.")}),
+  {o("url","url","Observed tab URL without query or fragment.")})},
  {"browser.select_tab", d(PrimitiveOperationType::BROWSER_SELECT_TAB,
   "Select a tab using an identifier returned by browser.tabs; never invent IDs.", "browser_control",
   s(R::NOT_APPLICABLE,R::NOT_APPLICABLE,R::NOT_APPLICABLE,R::REQUIRED,R::NOT_APPLICABLE,{
@@ -152,6 +157,7 @@ const unordered_map<string, PrimitiveDefinition> REGISTRY = {
   s(R::NOT_APPLICABLE,R::NOT_APPLICABLE,R::OPTIONAL,R::OPTIONAL,R::NOT_APPLICABLE,{
    p("application",T::APPLICATION,R::OPTIONAL,"Exact observed executable name when process_id is unavailable."),
    p("process_id",T::INTEGER,R::OPTIONAL,"Actual observed or launch-returned process ID.",{},true,1,true,4294967295.0),
+   p("query",T::STRING,R::OPTIONAL,"Visible control name such as Play. Returns matching clickable screen points from accessibility or desktop OCR for the focused window."),
    p("window_handle",T::STRING,R::OPTIONAL,"Decimal window_handle from an earlier scoped application observation."),
    p("target",T::FILE_PATH,R::OPTIONAL,"Exact requested document path to check against observed document/tab metadata.")}),
   {o("processes","array","Observed matching process identities."),o("windows","array","Observed windows, visibility/title/foreground and supported target associations.")})},
@@ -202,14 +208,15 @@ const unordered_map<string, PrimitiveDefinition> REGISTRY = {
  {"mouse.click", d(PrimitiveOperationType::MOUSE_CLICK,
   "Click screen coordinates with optional button and click count.", "mouse_input",
   s(R::NOT_APPLICABLE,R::NOT_APPLICABLE,R::NOT_APPLICABLE,R::NOT_APPLICABLE,R::NOT_APPLICABLE,{
-   p("x",T::INTEGER,R::REQUIRED,"Horizontal screen coordinate.",{},true,0),
-   p("y",T::INTEGER,R::REQUIRED,"Vertical screen coordinate.",{},true,0),
+   p("x",T::INTEGER,R::REQUIRED,"Horizontal screen coordinate.",{},true,-100000),
+   p("y",T::INTEGER,R::REQUIRED,"Vertical screen coordinate.",{},true,-100000),
+   p("window_handle",T::STRING,R::OPTIONAL,"Guard click against the window_handle returned by application.observe."),
    p("button",T::ENUM,R::OPTIONAL,"Mouse button; defaults to left.",{"left","right","middle"}),
    p("clickCount",T::INTEGER,R::OPTIONAL,"Click count; defaults to 1.",{},true,1,true,2)}),
   {o("clicked","boolean","Whether click was issued."),o("x","integer","Horizontal coordinate."),o("y","integer","Vertical coordinate.")})},
 
  {"browser.navigate", d(PrimitiveOperationType::BROWSER_NAVIGATE,
-  "Navigate the controlled browser to a validated HTTP(S) URL and wait for a DOM readiness condition.", "browser_control",
+  "Navigate an existing connected browser tab to a validated HTTP(S) URL and return a complete loaded DOM observation. First inspect browser.tabs and select a matching existing signed-in tab. Reuses exact or unique same-origin tabs instead of opening duplicates.", "browser_control",
   s(R::NOT_APPLICABLE,R::NOT_APPLICABLE,R::NOT_APPLICABLE,R::NOT_APPLICABLE,R::NOT_APPLICABLE,{
    p("url",T::URL,R::REQUIRED,"Absolute HTTP or HTTPS URL; credentials and non-web schemes are rejected."),
    p("ready_condition",T::ENUM,R::REQUIRED,"Readiness condition: domcontentloaded, load, networkidle, or selector.",{"domcontentloaded","load","networkidle","selector"}),
@@ -224,8 +231,13 @@ const unordered_map<string, PrimitiveDefinition> REGISTRY = {
    p("selector",T::STRING,R::OPTIONAL,"CSS selector that must become visible when ready_condition is selector."),
    p("timeout_ms",T::INTEGER,R::OPTIONAL,"Readiness timeout in milliseconds; defaults to 30000.",{},true,1000,true,120000)}),
   {o("ready","boolean","Whether the condition was satisfied."),o("url","url","Current page URL."),o("title","string","Current document title.")})},
+ {"browser.ocr", d(PrimitiveOperationType::BROWSER_OCR,
+  "Read the selected Brave tab viewport with local OCR when DOM labels are ambiguous. Returns text and normalized bounds; match these to fresh DOM evidence. OCR does not click or prove control identity.", "browser_control",
+  s(R::NOT_APPLICABLE,R::NOT_APPLICABLE,R::NOT_APPLICABLE,R::NOT_APPLICABLE,R::NOT_APPLICABLE,{
+   p("query",T::STRING,R::OPTIONAL,"Words to prioritize in the OCR result.")}),
+  {o("lines","array","Recognized text, confidence, and normalized viewport bounds.")})},
  {"browser.observe", d(PrimitiveOperationType::BROWSER_OBSERVE,
-  "Inspect the controlled page. Search query/role across the entire DOM, or page through elements with offset and next_offset. A page limit is not a limit on accessible elements.", "browser_control",
+  "Observe loaded page text, permitted frames/open shadow roots, authentication barriers and current controls. Companion returns bounded visible evidence, with query/role/offset paging for elements. DOM IDs are current only until the next observation.", "browser_control",
   s(R::NOT_APPLICABLE,R::NOT_APPLICABLE,R::NOT_APPLICABLE,R::NOT_APPLICABLE,R::NOT_APPLICABLE,{
    p("query",T::STRING,R::OPTIONAL,"Case-insensitive words to find in element text, label or href, across the entire page."),
    p("role",T::STRING,R::OPTIONAL,"Accessibility role hint for ranking. Other relevant controls remain visible; interpret labels, form context and affordances semantically."),
@@ -239,7 +251,7 @@ const unordered_map<string, PrimitiveDefinition> REGISTRY = {
    p("y",T::INTEGER,R::REQUIRED,"Vertical scroll distance.")}),
   {o("observation","object","Page state after scrolling.")})},
  {"browser.press", d(PrimitiveOperationType::BROWSER_PRESS,
-  "Send a key to an observed element in the controlled browser, regardless of which desktop window is focused. Use this for submitting browser forms instead of global keyboard.press.", "browser_control",
+  "Send a key event to an observed browser element. Use for keyboard interactions. Prefer browser.click on a visible Send or Submit control when submitting; synthetic keys may not trigger browser defaults.", "browser_control",
   s(R::NOT_APPLICABLE,R::NOT_APPLICABLE,R::NOT_APPLICABLE,R::NOT_APPLICABLE,R::NOT_APPLICABLE,{
    p("key",T::KEY,R::REQUIRED,"Playwright key or chord, such as Enter, Tab or Control+A."),
    p("element_id",T::STRING,R::OPTIONAL,"ID of the observed browser input/control."),
@@ -267,11 +279,26 @@ const unordered_map<string, PrimitiveDefinition> REGISTRY = {
    p("text",T::STRING,R::OPTIONAL,"Exact accessible name or visible text, used with role.")}),
   {o("typed","boolean","Whether text was entered."),o("url","url","Current browser URL.")})},
 
+ {"mouse.drag", d(PrimitiveOperationType::MOUSE_DRAG,
+  "Drag with the left mouse button between two observed screen points in the same foreground window, then release. Requires the observed window handle.", "mouse_input",
+  s(R::NOT_APPLICABLE,R::NOT_APPLICABLE,R::NOT_APPLICABLE,R::NOT_APPLICABLE,R::NOT_APPLICABLE,{
+   p("window_handle",T::STRING,R::REQUIRED,"Observed window handle."),
+   p("x",T::INTEGER,R::REQUIRED,"Start X on screen."),p("y",T::INTEGER,R::REQUIRED,"Start Y on screen."),
+   p("end_x",T::INTEGER,R::REQUIRED,"End X on screen."),p("end_y",T::INTEGER,R::REQUIRED,"End Y on screen.")}),
+  {o("released","boolean","Mouse button release was dispatched.")})},
+ {"window.capture", d(PrimitiveOperationType::WINDOW_CAPTURE,
+  "Save only the requested region of an observed application window as an image. Use observed screen bounds for the requested pane. Ask for a region if its bounds cannot be established. Never substitute the entire screen.", "desktop_capture",
+  s(R::NOT_APPLICABLE,R::NOT_APPLICABLE,R::NOT_APPLICABLE,R::NOT_APPLICABLE,R::NOT_APPLICABLE,{
+   p("window_handle",T::STRING,R::REQUIRED,"Observed window handle."),
+   p("x",T::INTEGER,R::OPTIONAL,"Left screen coordinate. Omit all four coordinates to ask the user to drag a region."),
+   p("y",T::INTEGER,R::OPTIONAL,"Top screen coordinate."),
+   p("end_x",T::INTEGER,R::OPTIONAL,"Right screen coordinate (exclusive)."),p("end_y",T::INTEGER,R::OPTIONAL,"Bottom screen coordinate (exclusive).")}),
+  {o("path","file_path","Saved image path."),o("width","integer","Crop width."),o("height","integer","Crop height.")})},
  {"mouse.move", d(PrimitiveOperationType::MOUSE_MOVE,
   "Move the pointer to screen coordinates without clicking.", "mouse_input",
   s(R::NOT_APPLICABLE,R::NOT_APPLICABLE,R::NOT_APPLICABLE,R::NOT_APPLICABLE,R::NOT_APPLICABLE,{
-   p("x",T::INTEGER,R::REQUIRED,"Horizontal screen coordinate.",{},true,0),
-   p("y",T::INTEGER,R::REQUIRED,"Vertical screen coordinate.",{},true,0)}),
+   p("x",T::INTEGER,R::REQUIRED,"Horizontal screen coordinate.",{},true,-100000),
+   p("y",T::INTEGER,R::REQUIRED,"Vertical screen coordinate.",{},true,-100000)}),
   {o("moved","boolean","Whether pointer movement was issued."),o("x","integer","Requested horizontal coordinate."),o("y","integer","Requested vertical coordinate.")})}
 };
 }

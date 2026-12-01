@@ -150,6 +150,9 @@ inline json observe(std::optional<DWORD> pid,const std::string& executable,const
         wchar_t title[2048]{};GetWindowTextW(hwnd,title,2048);
         auto association=documentAssociation(c.automation,hwnd,*c.target);
         json row={{"process_id",id},{"process_name",processName(id)},{"window_handle",std::to_string(reinterpret_cast<uintptr_t>(hwnd))},{"window_visible",IsWindowVisible(hwnd)!=FALSE},{"window_title",Utf8::path(std::filesystem::path(title))},{"foreground",GetForegroundWindow()==hwnd},{"target_observed",association["association"]=="exact_document_path"},{"target_evidence",association}};
+        RECT rect{};
+        if (GetWindowRect(hwnd,&rect))
+            row["screen_bounds"]={{"left",rect.left},{"top",rect.top},{"right",rect.right},{"bottom",rect.bottom}};
         row.update(processIdentity(id));
         for(const auto key:{"uia_name","uia_help_text","document_controls"})if(association.contains(key))row[key]=association[key];
         row["target_proof_level"]=row["target_observed"]==true?"exact":"unavailable";

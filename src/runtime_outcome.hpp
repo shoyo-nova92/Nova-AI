@@ -41,6 +41,7 @@ struct TaskResult {
     std::string lastExecutionIssue;
     std::string recovery;
     std::string answer;
+    std::string spokenAnswer;
     EffectAssurance effectAssurance=EffectAssurance::UNAVAILABLE;
     std::vector<EffectReport> effects;
 };

@@ -91,10 +91,7 @@ void readEnvironmentFile(const std::filesystem::path& path) {
 
 void loadEnvironmentFile(const std::filesystem::path& executablePath) {
     const auto currentDirectoryFile = findEnvironmentFile(std::filesystem::current_path(), false);
-    if (!currentDirectoryFile.empty()) {
-        readEnvironmentFile(currentDirectoryFile);
-        return;
-    }
-    const auto executableDirectoryFile = findEnvironmentFile(executablePath, true);
-    if (!executableDirectoryFile.empty()) readEnvironmentFile(executableDirectoryFile);
+    const auto root = currentDirectoryFile.empty() ? findEnvironmentFile(executablePath,true) : currentDirectoryFile;
+    if(root.empty()) return;
+    readEnvironmentFile(root);
 }

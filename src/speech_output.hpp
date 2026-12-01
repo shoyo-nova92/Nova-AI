@@ -7,9 +7,12 @@
 
 struct SpeechOptions {
     bool enabled=true,windowsFallback=true,playback=true,cache=true,narrateProgress=true;
+    bool cloudProgress=false;
     std::string endpoint="https://openrouter.ai/api/v1/audio/speech";
     std::string model="heygen/heygen-voice-1-turbo:free",voice="nadine",apiKey;
+    std::vector<std::string> apiKeys;
     unsigned sampleRate=44100,timeoutSeconds=25;
+    unsigned graceBeforeMs=5000,graceAfterMs=5000;
     std::filesystem::path cacheDirectory;
     static SpeechOptions fromEnvironment();
 };
@@ -20,6 +23,7 @@ struct SpeechResult {
 };
 class SpeechClient {
     SpeechOptions options_;
+    SpeechResult withKey(const std::string&,const std::function<bool()>&,const std::string&) const;
 public:
     explicit SpeechClient(SpeechOptions options):options_(std::move(options)){}
     SpeechResult synthesize(const std::string& text,const std::function<bool()>& cancelled={})const;

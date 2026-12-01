@@ -1,0 +1,29 @@
+{
+  "manifest_version": 3,
+  "name": "Nova Companion",
+  "version": "1.0.0",
+  "description": "Connect selected sites in this Brave profile to your local Nova assistant.",
+  "minimum_chrome_version": "120",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAysfrmdiXWKpjDNt08vAXAyD+BqoyUpqkrRUT7m0Mu2whbmG9/NsPSSq5uxI7uFx6MMyaas7/i6893OCF88G7suHq6T53rwcDOLKU5QueshY/5Ssjbj3XKoRRNSgvWr2AImd3Ir9xsC2l4Q35CAnzvQh9QXymS1Ev6JV8PwtXm61nJFXb/fKz+J2ZLmp2XN7rf6Q16+7eRbNh79BU/hqxHjUxvQLSqVJNQhaMqO0V5fBKvDStTjHRqnoXTiybgVqPdVz96hza+ao5drzACFv32UqpLX7NPSPSVTqBcKvnnE3b9jLl+VzACG/kVyEpfkQQsyOiWrkrER/BEllQswLpoQIDAQAB",
+  "permissions": [
+    "activeTab",
+    "alarms",
+    "scripting",
+    "storage",
+    "debugger"
+  ],
+  "optional_host_permissions": [
+    "http://*/*",
+    "https://*/*"
+  ],
+  "background": {
+    "service_worker": "worker.js"
+  },
+  "action": {
+    "default_title": "Nova Companion",
+    "default_popup": "popup.html"
+  },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'none'; connect-src ws://127.0.0.1:47622"
+  }
+}

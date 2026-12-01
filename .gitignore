@@ -50,3 +50,5 @@ Desktop.ini
 /python/*_test.py
 /models/wakeword/training_report.json
 /models/wakeword/streaming_validation.json
+
+!.env.*.example

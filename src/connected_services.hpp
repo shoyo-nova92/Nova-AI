@@ -24,10 +24,10 @@ using nlohmann::json;
 inline std::string env(const char* name,std::string fallback={}){const auto* value=std::getenv(name);return value&&*value?value:fallback;}
 inline json unavailable(const std::string& category,const std::string& message){return {{"success",false},{"category",category},{"message",message}};}
 inline std::string notionId(std::string value){
-    const auto query=value.find('?');if(query!=std::string::npos)value.erase(query);
+    const auto query=value.find_first_of("?#");if(query!=std::string::npos)value.erase(query);
     std::smatch match;const std::regex pattern("([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|[0-9a-fA-F]{32})$");
     if(!std::regex_search(value,match,pattern))throw std::runtime_error("Use an observed Notion UUID or page URL, not an invented resource name.");
-    std::string id=match[1];id.erase(std::remove(id.begin(),id.end(),'-'),id.end());return id;
+    std::string id=match[1];id.erase(std::remove(id.begin(),id.end(),'-'),id.end());std::transform(id.begin(),id.end(),id.begin(),[](unsigned char c){return std::tolower(c);});return id;
 }
 inline size_t receive(void* data,size_t size,size_t count,void* output){auto& text=*static_cast<std::string*>(output);const auto bytes=size*count;if(text.size()+bytes>8*1024*1024)return 0;text.append(static_cast<char*>(data),bytes);return bytes;}
 inline std::string escape(CURL* curl,const std::string& text){char* value=curl_easy_escape(curl,text.data(),static_cast<int>(text.size()));if(!value)throw std::runtime_error("Cannot encode service request");std::string result(value);curl_free(value);return result;}
@@ -82,20 +82,35 @@ inline json notion(const std::string& operation,const std::string& target,const 
     const std::vector<std::string> headers={"Authorization: Bearer "+token,"Notion-Version: 2025-09-03","Content-Type: application/json"};
     const auto readResource=[&](const std::string& preferred){
         std::vector<std::string> kinds;if(preferred!="auto" && !preferred.empty())kinds.push_back(preferred);
-        for(const auto* candidate:{"page","database","data_source","block"})if(std::find(kinds.begin(),kinds.end(),candidate)==kinds.end())kinds.push_back(candidate);
+        // An explicit data-source read is schema retrieval, not a resource-kind
+        // guess. Falling back to a database/page here can silently turn metadata
+        // into an alleged schema and trigger an unrelated historical row scan.
+        if(preferred!="data_source")for(const auto* candidate:{"page","database","data_source","block"})if(std::find(kinds.begin(),kinds.end(),candidate)==kinds.end())kinds.push_back(candidate);
         json observed;
         for(const auto& resource:kinds){
             const auto route=resource=="page"?"pages":resource=="database"?"databases":resource=="data_source"?"data_sources":"blocks";
             observed=http(base+"/"+route+"/"+id,"GET","",headers);
             observed["source_id"]=id;
-            if(observed.value("success",false)){observed["resolved_kind"]=resource;return observed;}
+            if(observed.value("success",false)){
+                if(resource=="data_source" && (!observed["data"].is_object() || !observed["data"].contains("properties") || !observed["data"]["properties"].is_object() || observed["data"].value("object",std::string("data_source"))!="data_source")){
+                    observed["success"]=false;observed["category"]="invalid_response";observed["message"]="Data-source endpoint did not return a property schema; database metadata is not schema evidence.";return observed;
+                }
+                observed["resolved_kind"]=resource;observed["resource_phase"]=resource=="data_source"?"schema":"metadata";return observed;
+            }
             const auto status=observed.value("http_status",0);if(status!=400 && status!=404)return observed;
         }return observed;
     };
     std::string url,method="GET",body;
     if(operation=="notion.read"){
         if(!kind.empty() && kind!="auto" && kind!="page" && kind!="database" && kind!="data_source" && kind!="block")throw std::runtime_error("Read kind must be auto, page, database, data_source or block");
-        return readResource(kind);
+        auto result=readResource(kind);
+        if(result.value("success",false) && result.value("resolved_kind",std::string{})=="page"){
+            // Page retrieval supplies properties, never the page body. Return the
+            // first block page together so callers cannot mistake metadata for content.
+            result["page_content"]=http(base+"/blocks/"+id+"/children?page_size=100","GET","",headers);
+            result["content_guidance"]="page_content contains the first page of body blocks. Follow its data.next_cursor with notion.children when data.has_more is true. Fetch relevant nested blocks with has_children and child pages/databases before claiming their content was read. A failed page_content read is not an empty page.";
+        }
+        return result;
     }else if(operation=="notion.children"){
         url=base+"/blocks/"+id+"/children?page_size=100";
         if(!cursor.empty()){auto* encoder=curl_easy_init();url+="&start_cursor="+escape(encoder,cursor);curl_easy_cleanup(encoder);}
@@ -115,6 +130,7 @@ inline json notion(const std::string& operation,const std::string& target,const 
             }else {result=unavailable("resource_selection_required","This database contains multiple data sources. Inspect their schemas and query each relevant source; do not choose an arbitrary first source.");result["database"]=database["data"];}
         }
     }
+    if(operation=="notion.query"){result["resource_phase"]="records";result["requested_cursor"]=cursor;result["requested_filter"]=(content.empty()?json::object():json::parse(content)).value("filter",json::object());}
     if(result.value("success",false))result["interpretation_guidance"]="Preserve original dates, properties, status groups, checkbox values, table cells and has_children. Follow next_cursor while has_more. Traverse child pages/databases and inspect data source schemas. Deduplicate views by data source ID. Determine relevance, completed versus pending and recurrence semantically from observed content and user timezone; never assume title/property words encode completion.";
     return result;
 }

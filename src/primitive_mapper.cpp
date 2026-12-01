@@ -117,6 +117,7 @@ bool assignParameter(PrimitiveParameters& output, const string& name,
                      const string& value, string& error) {
     // Keep this explicit: if the registry grows, unsupported storage fields fail loudly.
     if (name == "request_id") output.requestId = value;
+    else if (name == "refresh") output.refresh = value;
     else if (name == "confirmation") output.confirmation = value;
     else if (name == "name") output.name = value;
     else if (name == "location") output.location = value;
@@ -140,6 +141,8 @@ bool assignParameter(PrimitiveParameters& output, const string& name,
     else if (name == "x") output.x = value;
     else if (name == "y") output.y = value;
     else if (name == "button") output.button = value;
+    else if (name == "end_x") output.endX = value;
+    else if (name == "end_y") output.endY = value;
     else if (name == "clickCount") output.clickCount = value;
     else if (name == "url") output.url = value;
     else if (name == "ready_condition") output.readyCondition = value;
