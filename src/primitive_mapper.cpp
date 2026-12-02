@@ -183,6 +183,10 @@ bool convertAndValidateValue(const json& value,
                              string& error) {
     const string label = "Parameter '" + field.name + "' ";
     double numericValue = 0.0;
+    if (field.name=="window_handle" && value.is_number_integer()) {
+        output=value.dump();
+        return true;
+    }
 
     switch (field.type) {
         case PrimitiveParameterType::STRING:

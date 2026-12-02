@@ -1203,6 +1203,11 @@ ExecutionResult PrimitiveExecutionEngine::executeValidated(const PrimitiveOperat
         auto facts=ApplicationObservation::observe(pid,executable,target,window);
         if(!op.parameters.query.empty()){
             auto& matches=facts["matching_controls"]=nlohmann::json::array();
+            auto candidates=nlohmann::json::array();
+            const auto query=lower(op.parameters.query);
+            std::istringstream words(query);
+            std::set<std::string> terms;
+            for(std::string word;words>>word;)if(word.size()>=3)terms.insert(word);
             for(const auto& row:facts.at("windows")){
                 if(!row.value("foreground",false))continue;
                 const auto handle=row.at("window_handle").get<string>();
@@ -1216,13 +1221,24 @@ ExecutionResult PrimitiveExecutionEngine::executeValidated(const PrimitiveOperat
                     auto controls=nlohmann::json::parse(output,nullptr,false);
                     if(!controls.is_array())continue;
                     for(auto control:controls){
-                        if(lower(control.value("text",string{})).find(lower(op.parameters.query))==string::npos)continue;
-                        control["window_handle"]=handle;matches.push_back(control);
-                        if(matches.size()>=30)break;
+                        const auto label=lower(control.value("text",string{}));
+                        control["window_handle"]=handle;
+                        if(label.find(query)!=string::npos){
+                            matches.push_back(control);
+                            if(matches.size()>=30)break;
+                        }else if(candidates.size()<12 && std::any_of(terms.begin(),terms.end(),[&](const auto& word){
+                            std::istringstream tokens(label);
+                            for(std::string token;tokens>>token;)if(token==word)return true;
+                            return false;
+                        })){
+                            control["match"]="partial";
+                            candidates.push_back(control);
+                        }
                     }
                     if(!matches.empty())break;
                 }
             }
+            if(matches.empty())matches=std::move(candidates);
         }
         observed.factsJson=Utf8::dump(facts,"application.observe");return observed;
     }
