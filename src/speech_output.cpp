@@ -24,6 +24,7 @@
 #include <regex>
 #include <sstream>
 #include <thread>
+#include <utility>
 using nlohmann::json;
 namespace {
 std::string setting(const char* key,std::string fallback={}){const auto* value=std::getenv(key);return value&&*value?value:std::move(fallback);}
@@ -133,6 +134,7 @@ struct SpeechOutput::Impl {
     struct Message{std::string text;NarrationKind kind;};SpeechOptions options;SpeechClient client;StatusSink status;
     std::mutex mutex;std::condition_variable changed;std::deque<Message> queue;std::thread worker;std::atomic<unsigned> generation{0};bool closing=false,busy=false;NarrationKind current=NarrationKind::PROGRESS;std::string lastText;std::chrono::steady_clock::time_point lastQueued{},cooldown{};bool fallbackReported=false;
     Impl(SpeechOptions value,StatusSink sink):options(std::move(value)),client(options),status(std::move(sink)){if(options.enabled){curl_global_init(CURL_GLOBAL_DEFAULT);worker=std::thread([this]{run();});}}
+    std::function<void()> idleCallback;
     void report(const std::string& message){if(status)try{status(message);}catch(...){/* Audio diagnostics must never stop the worker. */}}
     void run(){
 #ifdef _WIN32
@@ -173,7 +175,12 @@ struct SpeechOutput::Impl {
                 else if(!fallbackReported){report("Speech unavailable; continuing with text. "+result.message);fallbackReported=true;}
             }}catch(const std::exception& error){report(std::string("Audio output unavailable; continuing with text. ")+error.what());}
             if(options.playback && !cancelled())grace(options.graceAfterMs);
-            {std::lock_guard lock(mutex);busy=false;changed.notify_all();}
+            {
+                std::lock_guard lock(mutex);
+                busy=false;
+                if(queue.empty() && idleCallback) std::exchange(idleCallback,{})();
+                changed.notify_all();
+            }
         }
 #ifdef _WIN32
         if(SUCCEEDED(com))CoUninitialize();
@@ -187,5 +194,11 @@ void SpeechOutput::speak(const std::string& input,NarrationKind kind){auto& stat
     else {state.queue.erase(std::remove_if(state.queue.begin(),state.queue.end(),[&](const auto& message){return kind==NarrationKind::REPLY || message.kind==NarrationKind::PROGRESS;}),state.queue.end());if(state.busy && (state.current==NarrationKind::PROGRESS || kind==NarrationKind::REPLY))++state.generation;}
     state.queue.push_back({std::move(text),kind});state.changed.notify_one();
 }
-void SpeechOutput::interrupt(){auto& state=*impl_;std::lock_guard lock(state.mutex);++state.generation;state.queue.clear();state.changed.notify_all();}
+void SpeechOutput::interrupt(){auto& state=*impl_;std::lock_guard lock(state.mutex);++state.generation;state.queue.clear();if(!state.busy && state.idleCallback)std::exchange(state.idleCallback,{})();state.changed.notify_all();}
 bool SpeechOutput::waitUntilIdle(std::chrono::milliseconds timeout){std::unique_lock lock(impl_->mutex);return impl_->changed.wait_for(lock,timeout,[&]{return !impl_->busy && impl_->queue.empty();});}
+void SpeechOutput::whenIdle(std::function<void()> callback){
+    auto& state=*impl_;
+    std::lock_guard lock(state.mutex);
+    if(state.busy || !state.queue.empty()) state.idleCallback=std::move(callback);
+    else callback();
+}

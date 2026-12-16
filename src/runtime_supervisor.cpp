@@ -51,6 +51,14 @@ void RuntimeSupervisor::handleOutcome(const TaskResult& result, std::ostream& ou
         if(available.retry)output << "[R] Retry dependency  ";
         if(available.answer)if(const auto pending=runtime_.pendingUserDecision()) {
             output << "Question: " << pending->questionId << "\n" << pending->intent << "\n";
+            if(pending->reason=="MARKDOWN_DRAFT_REVIEW"){
+                const auto& draft=pending->context.at("draft");
+                output << "Destination: " << draft.at("path").get<std::string>() << '\n';
+                for(const auto& source:draft.at("sources"))
+                    output << "Source: " << source.at("title").get<std::string>() << " | "
+                           << source.at("url").get<std::string>() << '\n';
+                output << "\n" << draft.at("markdown").get<std::string>() << "\n\n";
+            }
             for(size_t i=0;i<pending->candidates.size();++i) {
                 const auto& row=pending->candidates[i];
                 output << "[" << i+1 << "] Use " << row.value("name",std::string{}) << " — " << row.value("path",std::string{}) << " (score=" << row.value("match_score",0.0) << ")\n";
@@ -63,8 +71,10 @@ void RuntimeSupervisor::handleOutcome(const TaskResult& result, std::ostream& ou
     }
     output << "[V] New request  [Q] Quit\n";
 }
-SupervisorAction RuntimeSupervisor::readControl(std::istream& input, std::ostream& output, const TaskResult& result) {
+SupervisorAction RuntimeSupervisor::readControl(std::istream& input, std::ostream& output, const TaskResult& result,
+                                                const std::function<void()>& outcomeReported) {
     handleOutcome(result, output);
+    if(outcomeReported) outcomeReported();
     std::string line;
     const auto resetRequested = [&] {
         const auto reset = SessionCommands::reset(line);
@@ -72,6 +82,18 @@ SupervisorAction RuntimeSupervisor::readControl(std::istream& input, std::ostrea
         return reset.requested;
     };
     while (std::getline(input, line)) {
+        if(line.starts_with(":draft ")){
+            const auto pending=runtime_.pendingUserDecision();
+            if(pending && pending->reason=="MARKDOWN_DRAFT_REVIEW"){
+                if(line==":draft approve "+pending->questionId || line==":draft decline "+pending->questionId){
+                    questionId_=pending->questionId;
+                    answer_=line.starts_with(":draft approve ")?"approve":"decline";
+                    return SupervisorAction::ANSWER;
+                }
+            }
+            output << "This draft review is no longer active.\n";
+            continue;
+        }
         if (resetRequested()) return SupervisorAction::RESET;
         if(const auto pending=runtime_.pendingUserDecision()) {
             if((pending->reason=="USER_PAUSE" || pending->reason=="STRATEGY_GUIDANCE") && (line=="C" || line=="c")){questionId_=pending->questionId;answer_="continue";return SupervisorAction::ANSWER;}

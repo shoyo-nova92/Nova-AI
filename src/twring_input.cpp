@@ -78,7 +78,7 @@ HANDLE openPipe(const std::wstring& name) {
     return pipe;
 }
 
-std::vector<wchar_t> connectorEnvironment(const std::wstring& pipe) {
+std::vector<wchar_t> connectorEnvironment(const std::wstring& pipe, const std::filesystem::path& profile) {
     std::vector<wchar_t> environment;
     const auto add = [&](const std::wstring& name, const std::wstring& value) {
         const std::wstring entry = name + L"=" + value;
@@ -91,6 +91,7 @@ std::vector<wchar_t> connectorEnvironment(const std::wstring& pipe) {
         if (const auto* value = _wgetenv(name); value && *value) add(name, value);
     }
     add(L"NOVA_TWRING_PIPE", pipe);
+    add(L"CORD_CONNECT_CONFIG_DIR", profile.native());
     if (const auto* profile = _wgetenv(L"USERPROFILE"); profile && *profile) add(L"USERPROFILE", profile);
     environment.push_back(L'\0');
     return environment;
@@ -114,8 +115,12 @@ bool TwringInput::start() {
     const auto root = fs::path(std::wstring(module, length)).parent_path().parent_path();
     const auto connector = root / "logs" / "twring" / "twring-connect.mjs";
     const auto* appData = _wgetenv(L"APPDATA");
+    const auto* configuredProfile = _wgetenv(L"CORD_CONNECT_CONFIG_DIR");
+    fs::path profile;
+    if (configuredProfile && *configuredProfile) profile = root / configuredProfile;
+    else if (appData && *appData) profile = fs::path(appData) / "cord-connect";
     std::error_code error;
-    if (!appData || !pairedForNova(fs::path(appData) / "cord-connect" / "config.json", root) ||
+    if (profile.empty() || !pairedForNova(profile / "config.json", root) ||
         !fs::is_regular_file(connector, error)) {
         std::cerr << "[TWRING] Run tools/Start-NovaTwring.ps1 to set up and pair Twring.\n";
         return false;
@@ -141,7 +146,7 @@ bool TwringInput::start() {
     limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     if (!job_ || !SetInformationJobObject(job_, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) return false;
 
-    auto environment = connectorEnvironment(name);
+    auto environment = connectorEnvironment(name, profile);
     std::wstring command = L"\"" + std::wstring(node) + L"\" \"" + connector.native() + L"\"";
     STARTUPINFOW startup{};
     startup.cb = sizeof(startup);

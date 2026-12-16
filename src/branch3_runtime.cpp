@@ -254,6 +254,10 @@ Branch3Runtime::Branch3Runtime(GoalDecomposerLLM decomposer,PrimitiveMapperLLM m
     :executor_(executor?std::move(executor):[](const PrimitiveOperation& op){return PrimitiveExecutionEngine{}.execute(op);}),decomposer_(std::move(decomposer)),mapper_(std::move(mapper)),planner_(planner?NextActionPlanner(std::move(planner)):NextActionPlanner()),answerInterpreter_(std::move(answerInterpreter)) {}
 void Branch3Runtime::recordEvent(const std::string& event) {session_->result.stateLog+=event;if(eventSink_)eventSink_(event);}
 void Branch3Runtime::setNarrationSink(NarrationSink sink){if(adaptive_)adaptive_->setNarrationSink(std::move(sink));}
+void Branch3Runtime::setObservationSink(std::function<void(std::string_view,const nlohmann::json&)> sink){
+    if(adaptive_)adaptive_->setObservationSink(std::move(sink));
+}
+void Branch3Runtime::setConversation(const nlohmann::json& turns){if(adaptive_)adaptive_->setConversation(turns);}
 bool Branch3Runtime::hasActiveSession()const{return adaptive_?adaptive_->active():session_!=nullptr;}
 RuntimeControls Branch3Runtime::controls() const {
     if(adaptive_)return adaptive_->controls();

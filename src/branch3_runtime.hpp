@@ -5,6 +5,7 @@
 #include "primitive_execution_engine.hpp"
 #include "next_action_planner.hpp"
 #include <string>
+#include <string_view>
 #include <vector>
 #include <memory>
 #include <functional>
@@ -60,6 +61,8 @@ public:
     }
     void setEventSink(std::function<void(const std::string&)> sink) { eventSink_=std::move(sink); }
     void setNarrationSink(NarrationSink sink);
+    void setObservationSink(std::function<void(std::string_view,const nlohmann::json&)> sink);
+    void setConversation(const nlohmann::json& turns);
 
     // Decomposes once, then repeatedly observes, plans one operation, validates, and executes.
     Branch3RuntimeResult run(const std::string& goal);

@@ -228,7 +228,7 @@ class Bridge:
 
 
 class NovaProcess:
-    def __init__(self, executable, scratch, pairing_file, provider_url):
+    def __init__(self, executable, scratch, pairing_file, provider_url, *, mode="--text"):
         (scratch / ".env").write_text(
             "OPENROUTER_API_KEY=local-fixture-only\n"
             "NOVA_PLANNER_MODEL=local-qa-replay\n"
@@ -244,7 +244,7 @@ class NovaProcess:
         self.output = queue.Queue()
         self.lines = []
         self.process = subprocess.Popen(
-            [str(executable), "--text"], cwd=scratch, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            [str(executable), mode], cwd=scratch, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
         )
         self.reader = threading.Thread(target=self._read, daemon=True)
@@ -416,14 +416,15 @@ class NovaCompanionBrowser(unittest.TestCase):
     executable = None
 
     def setUp(self):
-        if self._testMethodName == "test_native_nova_with_local_provider" and not self.executable:
+        needs_nova = self._testMethodName.startswith("test_native_nova_")
+        if needs_nova and not self.executable:
             self.skipTest("Pass --nova <built Nova.exe> to run the native planner replay")
         temp = tempfile.TemporaryDirectory(prefix="nova-companion-qa-")
         self.addCleanup(temp.cleanup)
         self.scratch = Path(temp.name)
         self.extension = self.scratch / "extension"
         self.port = 47622
-        if self._testMethodName != "test_native_nova_with_local_provider":
+        if not needs_nova:
             with socket.socket() as reserve:
                 reserve.bind(("127.0.0.1", 0))
                 self.port = reserve.getsockname()[1]
@@ -568,6 +569,31 @@ class NovaCompanionBrowser(unittest.TestCase):
     def grant_popup(self):
         self.popup.locator("#site").fill(self.site.origin)
         self.popup.locator("#grant").click()
+
+    def open_access_options(self):
+        options = self.popup.locator("details.options")
+        if options.get_attribute("open") is None:
+            options.locator("summary").click()
+
+    def test_popup_keyboard_validation_and_live_site_focus(self):
+        site = self.popup.locator("#site")
+        site.fill("not a site")
+        site.press("Enter")
+        expect(site).to_have_attribute("aria-invalid", "true")
+        expect(self.popup.locator("#site-error")).to_have_text("Enter an HTTP or HTTPS site.")
+        site.fill(self.site.origin)
+        expect(site).not_to_have_attribute("aria-invalid", "true")
+        expect(self.popup.locator("#site-error")).to_be_empty()
+        site.press("Enter")
+
+        granted = self.popup.locator("#sites").get_by_role("button", name=self.site.origin, exact=True)
+        expect(granted).to_be_visible()
+        granted.focus()
+        self.popup.wait_for_timeout(1200)  # Let a connection poll update the popup.
+        expect(granted).to_be_focused()
+        granted.press("Enter")
+        expect(site).to_have_value(self.site.origin)
+        expect(site).to_be_focused()
 
     def test_local_browser_workflow_and_lifecycle(self):
         self.assertFalse(self.bridge.request("status").get("connected", False))
@@ -874,6 +900,7 @@ class NovaCompanionBrowser(unittest.TestCase):
         self.wait_connected()
         self.assertEqual(self.success("tabs", target="")["tabs"], [])
 
+        self.open_access_options()
         self.popup.locator("#grant-all").click()
         expect(self.popup.locator("#scope")).to_have_text("Access: all HTTP and HTTPS websites")
         tabs = self.success("tabs", target="")["tabs"]
@@ -887,6 +914,7 @@ class NovaCompanionBrowser(unittest.TestCase):
         self.wait_connected()
         expect(self.popup.locator("#scope")).to_have_text("Access: all HTTP and HTTPS websites")
         self.assertIn(self.same_host_other_port.origin, {tab["origin"] for tab in self.success("tabs", target="")["tabs"]})
+        self.open_access_options()
         self.popup.locator("#revoke-all").click()
         expect(self.popup.locator("#scope")).to_have_text("Access: individually granted sites")
         self.assertEqual(self.success("tabs", target="")["tabs"], [])
@@ -1001,6 +1029,7 @@ class NovaCompanionBrowser(unittest.TestCase):
         self.grant_popup()
         self.popup.bring_to_front()
         self.select()
+        self.open_access_options()
         self.popup.locator("#ocr").click()
         expect(self.popup.locator("#ocr")).to_have_text("Disable visual OCR")
         worker = self.browser.service_workers[0]
@@ -1034,6 +1063,7 @@ class NovaCompanionBrowser(unittest.TestCase):
         typed = self.success("commit", ticket=self.prepare("type", self.element("Draft"), content=DRAFT))
         self.assertEqual(typed["action_outcome"], "draft_updated")
         self.assertEqual(self.bridge.request("ocr").get("failure_category"), "ocr_permission_required")
+        self.open_access_options()
         self.popup.locator("#ocr").click()
         expect(self.popup.locator("#ocr")).to_have_text("Disable visual OCR")
         if sys.platform == "win32":
@@ -1101,6 +1131,121 @@ class NovaCompanionBrowser(unittest.TestCase):
         for secret in (COOKIE, PASSWORD, TOKEN, self.secret):
             self.assertNotIn(secret, observations)
         print("PASS Nova.exe routes local planner evidence through Brave, requires exact confirmation, and journals verified delivery", flush=True)
+
+    def test_native_nova_reviews_brave_notes_before_saving(self):
+        class NotePlanner(LocalPlanner):
+            def __init__(self):
+                self.notes = {}
+                super().__init__()
+
+            def decide(self, context):
+                goal = context["ORIGINAL_USER_GOAL"]
+                title, origin, detail, destination = self.notes[goal]
+                issued = self.operations.setdefault(goal, [])
+                step = context["ready_step_ids"][0]
+
+                def operate(name, parameters):
+                    issued.append(name)
+                    return {
+                        "status": "operation", "step_id": step,
+                        "operation": {"name": name, "parameters": parameters},
+                        "confidence": {"score": .99, "needs_confirmation": False,
+                                       "reason": "The request names an observed fixture."},
+                        "message": f"Reading {title}.",
+                    }
+
+                if not issued:
+                    return operate("browser.tabs", {"target": title})
+                if "browser.select_tab" not in issued:
+                    tabs = context["current_browser_tabs"]["tabs"]
+                    tab = next(tab for tab in tabs if tab["title"] == title and tab["url"] == origin)
+                    return operate("browser.select_tab", {"target": tab["id"]})
+                browser = context["current_browser"]
+                if detail not in browser.get("visible_text", ""):
+                    assert "browser.observe" not in issued, f"Detail wasn't observed on {title!r}"
+                    return operate("browser.observe", {"query": detail})
+                assert browser["url"] == origin, "The detail must come from the granted source."
+                markdown = f"# {title}\n\n- Observed: {detail}.\n\n[{title}]({browser['url']})\n"
+                sources = [{"title": title, "url": browser["url"]}]
+                if title == "Nova QA other page":
+                    # The ordinary populated-file operation must reach the same review gate.
+                    proposal = operate("filesystem.create_file", {
+                        "location": str(destination.parent), "name": destination.name, "content": markdown,
+                    })
+                    return {**proposal, "sources": sources}
+                return {
+                    "status": "review_markdown", "step_id": step, "path": str(destination),
+                    "markdown": markdown, "sources": sources,
+                }
+
+        self.bridge.close()
+        planner = NotePlanner()
+        self.addCleanup(planner.close)
+        native_root = self.scratch / "native"
+        native_root.mkdir()
+        nova = NovaProcess(self.executable, native_root, self.pairing_file, planner.url, mode="--overlay")
+        self.addCleanup(nova.close)
+        nova.wait_for("[OVERLAY_READY]")
+        self.connect_popup(self.secret)
+        expect(self.popup.locator("#status")).to_contain_text("Connected", timeout=22000)
+        self.grant_popup()
+        self.popup.locator("#site").fill(self.same_host_other_port.origin)
+        self.popup.locator("#grant").click()
+        self.popup.wait_for_timeout(400)
+
+        def next_result():
+            nova.wait_for("[OVERLAY_RESULT]")
+            return json.loads(nova.lines[-1].partition("[OVERLAY_RESULT] ")[2])
+
+        cases = (
+            ("Nova QA board", self.site.origin, "Local discussion board", False),
+            ("Nova QA other page", self.same_host_other_port.origin, "Local alternative page", True),
+        )
+        approved = None
+        for number, (title, origin, detail, approve) in enumerate(cases):
+            destination = native_root / f"reviewed-{number}.md"
+            goal = f"Read {title} at {origin} and draft one note in {destination} for my review."
+            planner.notes[goal] = title, origin, detail, destination
+            nova.type(goal)
+            prompt = next_result()
+            self.assertEqual(prompt["outcome"], "NEEDS_USER")
+            review = prompt["draft_review"]
+            self.assertEqual(review["path"], str(destination))
+            self.assertIn(detail, review["markdown"])
+            self.assertEqual(len(review["sources"]), 1)
+            source = review["sources"][0]
+            self.assertEqual((source["title"], source["url"]), (title, origin))
+            self.assertTrue(source["verified"])
+            self.assertFalse(destination.exists())
+            nova.type(":draft approve mismatched-review")
+            nova.wait_for("This draft review is no longer active.")
+            self.assertFalse(destination.exists())
+            activity = [json.loads(line.partition("[OVERLAY_ACTIVITY] ")[2])
+                        for line in nova.lines if "[OVERLAY_ACTIVITY] " in line]
+            self.assertTrue(any(entry.get("target") == title for entry in activity))
+            command = "approve" if approve else "decline"
+            nova.type(f":draft {command} {review['id']}")
+            result = next_result()
+            if approve:
+                self.assertEqual(result["outcome"], "COMPLETED")
+                approved = destination, review["markdown"].encode("utf-8")
+                self.assertEqual(destination.read_bytes(), approved[1])
+                self.assertIn({"label": destination.name, "path": str(destination), "kind": "saved_draft"},
+                              result["receipt"]["targets"])
+                nova.type(f":draft approve {review['id']}")
+                nova.wait_for("This draft review is no longer active.")
+            else:
+                self.assertEqual(result["outcome"], "CANCELLED")
+                self.assertFalse(destination.exists())
+            nova.type("V")
+            nova.wait_for("[NOVA INPUT]")
+            self.assertEqual(planner.errors, [])
+
+        self.assertIsNotNone(approved)
+        self.assertEqual(list(native_root.glob("*.md")), [approved[0]])
+        self.assertEqual(approved[0].read_bytes(), approved[1])
+        self.assertEqual(self.site.records, [])
+        self.assertEqual(self.same_host_other_port.records, [])
 
 
 if __name__ == "__main__":

@@ -1,23 +1,60 @@
 <!doctype html>
 <html lang="en">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
-<title>Nova Companion</title><link rel="stylesheet" href="popup.css"><script src="popup.js" defer></script></head>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Nova Companion</title>
+  <link rel="stylesheet" href="popup.css">
+  <script src="popup.js" defer></script>
+</head>
 <body>
-<h1>Nova Companion</h1>
-<p id="status" role="status">Checking connection…</p>
-<label for="pairing">Pairing code</label>
-<input id="pairing" type="password" autocomplete="off" placeholder="Only needed for first setup" maxlength="64">
-<div class="row"><button id="connect">Connect</button><button id="disconnect">Disconnect</button></div>
-<h2>Sites Nova can use</h2>
-<p>Grant a site to share its open tabs and visible page content with Nova.</p>
-<p id="scope" role="status">Checking site access…</p>
-<div class="row"><button id="grant-all">Allow all websites</button><button id="revoke-all">Turn off all-site access</button></div>
-<p>All-site access persists in this Brave profile. Action prompts depend on your Nova settings.</p>
-<div class="row"><button id="ocr">Enable visual OCR</button></div>
-<p>OCR reads the selected tab locally. Brave may show a debugging notice during capture.</p>
-<label for="site">Site origin</label>
-<input id="site" type="url" autocomplete="off" placeholder="https://example.com">
-<div class="row"><button id="grant">Grant site access</button><button id="revoke">Revoke selected site</button></div>
-<ul id="sites"></ul>
-<p id="notice" role="alert"></p>
-</body></html>
+  <header class="masthead">
+    <span class="mark" aria-hidden="true">N</span>
+    <h1>Nova Companion</h1>
+  </header>
+  <main>
+    <section aria-labelledby="connection-heading">
+      <div class="section-header">
+        <h2 id="connection-heading">Connection</h2>
+        <p id="status" role="status">Checking connection…</p>
+      </div>
+      <form id="connection-form">
+        <label for="pairing">Pairing code</label>
+        <input id="pairing" type="password" autocomplete="off" placeholder="Only needed for first setup" maxlength="64">
+        <div class="actions">
+          <button id="connect" class="primary" type="submit">Connect</button>
+          <button id="disconnect" type="button" disabled>Disconnect</button>
+        </div>
+      </form>
+    </section>
+    <section aria-labelledby="access-heading">
+      <h2 id="access-heading">Sites Nova can use</h2>
+      <p id="scope" role="status">Checking site access…</p>
+      <p class="description">Grant a site to share its open tabs and visible page content with Nova.</p>
+      <form id="site-form" novalidate>
+        <label for="site">Site origin</label>
+        <input id="site" type="url" autocomplete="off" spellcheck="false" placeholder="https://example.com" aria-describedby="site-error">
+        <p id="site-error" class="error" role="alert"></p>
+        <div class="actions">
+          <button id="grant" class="primary" type="submit">Grant site access</button>
+          <button id="revoke" type="button">Revoke selected site</button>
+        </div>
+      </form>
+      <ul id="sites" aria-label="Granted sites"></ul>
+    </section>
+    <details class="options">
+      <summary>Access options</summary>
+      <p class="description">All-site access persists in this Brave profile. Action prompts depend on your Nova settings.</p>
+      <div class="actions">
+        <button id="grant-all" type="button" disabled>Allow all websites</button>
+        <button id="revoke-all" type="button" disabled>Turn off all-site access</button>
+      </div>
+      <div class="ocr">
+        <button id="ocr" type="button" disabled>Enable visual OCR</button>
+        <p class="description">OCR reads the selected tab locally. Brave may show a debugging notice during capture.</p>
+      </div>
+    </details>
+    <p id="notice" class="error" role="alert"></p>
+  </main>
+</body>
+</html>

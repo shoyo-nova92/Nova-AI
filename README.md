@@ -101,6 +101,10 @@ From the repository root, build the current source with one command:
 .\tools\Build-Nova.ps1
 ```
 
+Say **Hey Nova** to bring the desktop window forward and start a hands-free conversation. After Nova's greeting, speak your request. Nova sends it when you finish speaking, reads the reply aloud, and listens for a follow-up. Say **stop listening**, click the active mic, or hide Nova to end the exchange. Double-**N** still opens the window, and you can use the mic beside Send for manual dictation. Completed tasks trigger a Windows notification and chime. Wake-word detection and dictation use the optional voice dependencies below.
+
+The desktop prepares short HeyGen cues once and plays them from its local cache. Replies and progress updates use the configured OpenRouter speech keys and HeyGen voice. Desktop speech skips the console's before-and-after grace periods. Hands-free chat warms Whisper Small on CUDA when the model is already installed. Manual dictation uses Whisper Large-v3. The current HeyGen Turbo endpoint bills by character.
+
 For version 0.1.2, `.\tools\Build-Nova.ps1 -Run` builds and opens the Nova chat window. Add `-Text` for the text console or `-Voice` for the wakeword console. Browser outcome recovery accepts semantic confirmation from fresh DOM/OCR or the user's own report, retaining the source in the session journal. No special confirmation prefix is required. A focused semantic interpretation runs once when you answer an uncertain-action question, so an omitted field in the general planner response cannot cause the same question to repeat. Bare continuation does not assert that an action succeeded.
 
 The script configures a Release build and builds only NOVA in `build-release`, with four parallel jobs and developer tests excluded. Repeating it incrementally rebuilds changed source; it never chooses an executable by folder timestamp. Add `-Run` to build and launch, or `-Run -Text` for text input. Set `NOVA_MSYS2_BIN` if MSYS2's UCRT64 tools are installed outside `C:\msys64\ucrt64\bin`. A failed build stops without launching an older executable.
@@ -114,6 +118,14 @@ Launch from the **repository root**, so Python helpers and configuration paths r
 ```
 
 Run `.\tools\Start-Nova.ps1` with no arguments to open Nova’s chat window. It shows local and Twring messages in the same conversation. **Start fresh** clears the active task while keeping the chat visible.
+
+**Task time** runs from submission to the task's terminal result, including time spent waiting for clarification. The usage meter compares the displayed task's planner requests to the average across saved terminal task sessions. The model list below shows activity for the current app launch. Local and phone requests share the model list and keep independent task timers.
+
+**Work receipts** appear below applicable results. They show observed files or pages and distinguish an accepted dispatch, a verified effect, and a direct user report. **Activity** shows the latest observed target and verified step. For a desktop task, use **Pause** or **Take over**, then **Resume** to refresh observations and continue the retained task.
+
+To review a Markdown draft, ask Nova to draft notes, show the draft, and save it as a new `.md` file. Nova shows the exact contents, destination, and sources. **Approve & save** creates the file and verifies it by reading it back. **Decline** leaves the destination untouched. If you first asked over the phone, make the request again in the desktop window to review and save it.
+
+Click the orb to toggle cursor tracking. See the [animation file instructions](assets/README.md) for the editable After Effects preview and optional GIF override.
 
 Start with a small request such as `Create a folder named NovaDemo on my desktop`. Read the console output and any clarification prompts. Type `q` or `quit` at the request prompt to exit.
 
@@ -241,3 +253,9 @@ CMakeLists.txt       Application build definition
 ## License and third-party assets
 
 This repository currently has no project-wide license file. Public source availability alone does not grant a general redistribution license. Dependencies and bundled model assets have their own terms; see the [wakeword attribution](models/wakeword/README.md#sources-and-attribution) before redistributing or using those assets commercially.
+## Local folders
+
+- `build-release/Nova.exe` is the desktop entry point. `companion/` is the Brave extension folder selected in Brave.
+- `.venv-win/` runs Nova's UI and helpers. `.venv-ocr/` supports detailed Brave OCR.
+- `local/api-testing/postman/` contains local API contracts, mocks and simulations. Run references to these files from the repository root.
+- `local/archives/repo-cleanup/` stores the previous cleanup archive and its recovery files.

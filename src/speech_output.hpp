@@ -9,7 +9,7 @@ struct SpeechOptions {
     bool enabled=true,windowsFallback=true,playback=true,cache=true,narrateProgress=true;
     bool cloudProgress=false;
     std::string endpoint="https://openrouter.ai/api/v1/audio/speech";
-    std::string model="heygen/heygen-voice-1-turbo:free",voice="nadine",apiKey;
+    std::string model="heygen/heygen-voice-1-turbo",voice="nadine",apiKey;
     std::vector<std::string> apiKeys;
     unsigned sampleRate=44100,timeoutSeconds=25;
     unsigned graceBeforeMs=5000,graceAfterMs=5000;
@@ -36,6 +36,7 @@ public:
     void speak(const std::string& text,NarrationKind kind=NarrationKind::REPLY);
     void interrupt();
     bool waitUntilIdle(std::chrono::milliseconds timeout);
+    void whenIdle(std::function<void()> callback);
     static std::string readableText(const std::string& text);
     static std::vector<std::string> splitText(const std::string& text,size_t maximumBytes=3900);
     static void saveWave(const std::filesystem::path& path,const SpeechAudio& audio);

@@ -19,6 +19,7 @@
 #include "utf8_text.hpp"
 #include "env_loader.hpp"
 #include "nova_companion.hpp"
+#include "work_receipt.hpp"
 #include <thread>
 #include <filesystem>
 #include <iostream>
@@ -62,6 +63,7 @@ TaskResult processOneRequest(const InputEvent& input, Logger& logger, Branch3Run
                 const auto response=ConversationHandler{}.handle(input.rawText);
                 if (response.success) {
                     result.answer=response.content;
+                    result.conversational=true;
                     result.outcome=RuntimeOutcome::COMPLETED; result.cause=RuntimeCause::NONE; result.blockedStage.clear();
                 } else { result.outcome=RuntimeOutcome::EXTERNAL_UNAVAILABLE; result.cause=dependencyCause(response.failureCategory); }
                 result.message=response.message; return result;
@@ -92,7 +94,8 @@ private:
     std::string previous_;
 };
 
-std::string handlePhoneRequest(std::string text, Logger& logger, Branch3Runtime& runtime) {
+std::string handlePhoneRequest(std::string text, Logger& logger, Branch3Runtime& runtime,
+                               bool& completed, TaskResult& reported) {
     const auto reset = SessionCommands::reset(text);
     if (reset.requested) {
         runtime.abandonSession();
@@ -121,6 +124,8 @@ std::string handlePhoneRequest(std::string text, Logger& logger, Branch3Runtime&
     if (command == "retry" && controls.retry) {
         result = runtime.retryBlockedDependency();
     } else if (const auto pending = runtime.pendingUserDecision()) {
+        if(pending->reason=="MARKDOWN_DRAFT_REVIEW" && command!="no" && command!="decline" && command!="reject")
+            return "Open Nova on your PC and request the draft there so you can review its exact text and destination before saving.";
         // Speech recognition commonly adds punctuation to short approval replies.
         const bool shortAnswer = command == "yes" || command == "no" || command == "approve" ||
             command == "confirm" || command == "go ahead" || command == "decline" ||
@@ -139,7 +144,13 @@ std::string handlePhoneRequest(std::string text, Logger& logger, Branch3Runtime&
     }
 
     logger.log("INFO", "PHONE_RESULT", result.message, outcomeName(result.outcome));
-    if (const auto pending = runtime.pendingUserDecision()) return pending->intent;
+    reported=result;
+    if (const auto pending = runtime.pendingUserDecision()) {
+        if(pending->reason=="MARKDOWN_DRAFT_REVIEW")
+            return "I prepared a draft. Open Nova on your PC and request it there to review and save. I haven't saved a file.";
+        return pending->intent;
+    }
+    completed = result.outcome == RuntimeOutcome::COMPLETED;
     if (!result.spokenAnswer.empty()) return result.spokenAnswer;
     if (!result.answer.empty()) return result.answer;
     return result.message.empty() ? "Nova finished this turn. Check the Nova window for details." : result.message;
@@ -169,18 +180,53 @@ int launchDesktop() {
     return 0;
 }
 
+int cacheVoiceCues(const SpeechOptions& options) {
+    if(!options.enabled || !options.playback) return 0;
+    namespace fs = std::filesystem;
+    const fs::path directory="audio_output/voice-cues";
+    fs::create_directories(directory);
+    const SpeechClient client(options);
+    const std::pair<const char*,const char*> cues[]={
+        {"yeah","Yeah?"},
+        {"whats-up","Hey. What's up?"},
+        {"trouble","Uh-oh. What are we getting into?"},
+        {"hold-on","Hmm. Give me a sec."},
+        {"again","Huh? I missed that. Try me again."}
+    };
+    for(const auto& [name,line]:cues){
+        const auto file=directory/(std::string(name)+".wav");
+        if(fs::exists(file)) continue;
+        const auto result=client.synthesize(line);
+        if(!result.success){
+            std::cerr<<"Voice cues unavailable ("<<result.category<<", HTTP "<<result.httpStatus<<").\n";
+            return 1;
+        }
+        auto temporary=file;
+        temporary+=std::to_string(GetCurrentProcessId())+".tmp";
+        SpeechOutput::saveWave(temporary,result.audio);
+        if(!MoveFileExW(temporary.c_str(),file.c_str(),MOVEFILE_REPLACE_EXISTING)){
+            fs::remove(temporary);
+            throw std::runtime_error("Could not install the cached voice cue");
+        }
+        std::cout<<"Cached "<<name<<" via "<<options.model<<" (HTTP "<<result.httpStatus<<").\n";
+    }
+    return 0;
+}
+
 class OverlayReset {
 public:
-    explicit OverlayReset(bool enabled) {
+    explicit OverlayReset(bool enabled, bool pauseOnly=false) {
         if (!enabled) return;
-        name_ = "Local\\NovaReset_" + std::to_string(GetCurrentProcessId());
+        name_ = (pauseOnly?"Local\\NovaPause_":"Local\\NovaReset_") + std::to_string(GetCurrentProcessId());
         event_ = CreateEventA(nullptr, TRUE, FALSE, name_.c_str());
         if (!event_) { name_.clear(); return; }
-        watch_ = std::jthread([this](std::stop_token stop) {
+        watch_ = std::jthread([this,pauseOnly](std::stop_token stop) {
             while (!stop.stop_requested()) {
                 if (WaitForSingleObject(event_, 40) != WAIT_OBJECT_0) continue;
-                if (RuntimeControl::active() && !RuntimeControl::isPauseRequested())
+                if (RuntimeControl::active() && !RuntimeControl::isPauseRequested()) {
                     RuntimeControl::requestPause(RuntimeControl::PauseSource::HOTKEY);
+                    if(pauseOnly) ResetEvent(event_);
+                }
                 Sleep(25);
             }
         });
@@ -209,6 +255,8 @@ int main(int argc, char** argv) {
 #endif
     try {
         loadEnvironmentFile(argc > 0 ? std::filesystem::path(argv[0]) : std::filesystem::path{});
+        if(argc>1 && std::string_view(argv[1])=="--cache-voice-cues")
+            return cacheVoiceCues(SpeechOptions::fromEnvironment());
     } catch (const std::exception& error) {
         std::cerr << "Environment configuration error: " << error.what() << '\n';
         return 1;
@@ -222,7 +270,12 @@ int main(int argc, char** argv) {
         std::cout << "[NOVA COMPANION] " << companion << '\n';
     const bool overlay=argc>1 && std::string(argv[1])=="--overlay";
     bool keyboard=overlay || (argc>1 && std::string(argv[1])=="--text");
-    const auto speechOptions=SpeechOptions::fromEnvironment();
+    auto speechOptions=SpeechOptions::fromEnvironment();
+    if(overlay){
+        speechOptions.graceBeforeMs=0;
+        speechOptions.graceAfterMs=0;
+        speechOptions.cloudProgress=true;
+    }
     SpeechOutput speech(speechOptions,[](const std::string& message){std::cerr<<"[VOICE] "<<message<<'\n';});
     VoiceInterrupt interruption([&]{
         speech.interrupt();
@@ -245,7 +298,15 @@ int main(int argc, char** argv) {
         std::cout<<"[SESSION] "<<Utf8::path(activation)<<'\n';
     };
     const NarrationSink narrate=[&](const std::string& text,NarrationKind kind){
+        if(overlay && (kind==NarrationKind::PROGRESS || kind==NarrationKind::STRATEGY)){
+            speech.speak(text,NarrationKind::PROGRESS);
+            return;
+        }
         if(kind!=NarrationKind::REPLY && kind!=NarrationKind::QUESTION)return;
+        if(overlay){
+            speech.speak(text,kind);
+            return;
+        }
         std::string line=text;
         if(kind==NarrationKind::REPLY && speechOptions.enabled){
             const auto reply=LLMClient{}.generate(
@@ -268,10 +329,28 @@ int main(int argc, char** argv) {
     Branch3Runtime phoneRuntime;
     phoneRuntime.setEventSink([](const std::string& event) { std::cout << event; });
     OverlayReset resetSignal(overlay);
+    OverlayReset pauseSignal(overlay,true);
+    OverlayWork desktopWork("desktop"),phoneWork("phone");
+    const auto observeForOverlay=[](OverlayWork& work) {
+        return [&work](std::string_view type,const nlohmann::json& detail) {
+            const auto update=work.observe(type,detail);
+            if(!update.is_null())
+                std::cout << "\n[OVERLAY_ACTIVITY] " << update.dump(-1,' ',false,nlohmann::json::error_handler_t::replace) << '\n';
+        };
+    };
+    if(overlay) {
+        runtime.setObservationSink(observeForOverlay(desktopWork));
+        phoneRuntime.setObservationSink(observeForOverlay(phoneWork));
+    }
+    auto conversation=nlohmann::json::array();
     const auto resetSessions = [&](bool ready=true) {
         resetSignal.take();
+        pauseSignal.take();
+        desktopWork.reset();
+        phoneWork.reset();
         runtime.abandonSession();
         phoneRuntime.abandonSession();
+        conversation.clear();
         RuntimeControl::clearPause();
         speech.interrupt();
         if (overlay) std::cout << "[OVERLAY_RESET] " << nlohmann::json{
@@ -281,17 +360,30 @@ int main(int argc, char** argv) {
     TwringInput twring;
     const bool phoneEnabled = twring.start();
     if (overlay) std::cout << "[OVERLAY_READY] " << nlohmann::json{
-        {"twring",phoneEnabled},{"reset_event",resetSignal.name()}}.dump() << '\n';
+        {"twring",phoneEnabled},{"reset_event",resetSignal.name()},{"pause_event",pauseSignal.name()}}.dump() << '\n';
     const auto pollPhone = [&] {
         twring.poll([&](const std::string& envelope) {
             const std::string text(SessionCommands::phoneText(envelope));
-            if (overlay) std::cout << "\n[OVERLAY_PHONE] " << nlohmann::json{{"role","user"},{"text",text}}.dump() << '\n';
-            std::string answer = handlePhoneRequest(text, logger, phoneRuntime);
+            if (overlay) {
+                const auto reset = SessionCommands::reset(text);
+                std::cout << "\n[OVERLAY_PHONE] " << nlohmann::json{{"role","user"},{"text",text},
+                    {"fresh",reset.requested && !reset.nextGoal.empty()}}.dump() << '\n';
+            }
+            bool completed = false;
+            TaskResult reported;
+            std::string answer = handlePhoneRequest(text, logger, phoneRuntime, completed, reported);
+            const auto phonePending=phoneRuntime.pendingUserDecision();
+            bool awaiting = !completed && (phoneRuntime.pendingUserDecision().has_value() ||
+                                           phoneRuntime.controls().retry || phoneRuntime.controls().reobserve);
             if (resetSignal.take()) {
                 resetSessions();
                 answer = "I ended the previous task. What would you like to do next?";
+                completed = false;
+                awaiting = false;
             }
-            if (overlay) std::cout << "[OVERLAY_PHONE] " << nlohmann::json{{"role","nova"},{"text",answer}}.dump() << '\n';
+            if (overlay) std::cout << "[OVERLAY_PHONE] " << nlohmann::json{{"role","nova"},{"text",answer},
+                {"completed",completed},{"awaiting",awaiting},{"question_reason",phonePending?phonePending->reason:""},
+                {"receipt",phoneWork.receipt(reported,reported.savedDraftPath)}}.dump() << '\n';
             return answer;
         });
     };
@@ -329,15 +421,36 @@ int main(int argc, char** argv) {
         speech.interrupt();
         beginActivation("TEXT_INPUT");
         SessionJournal::append(activation/"events.jsonl",{{"at",SessionJournal::timestamp()},{"type","USER_REQUEST"},{"text",event.rawText}});
-        interruption.setEnabled(!overlay);
+        interruption.setEnabled(true);
+        if(overlay) runtime.setConversation(conversation);
         auto result=processOneRequest(event,logger,runtime);
         while (supervisor.running()) {
             if (resetSignal.take()) { resetSessions(); break; }
+            pauseSignal.take();
             if(overlay){
                 const auto pending=runtime.pendingUserDecision();
-                std::cout<<"[OVERLAY_RESULT] "<<nlohmann::json{{"answer",result.spokenAnswer.empty()?result.answer:result.spokenAnswer},{"question",pending?pending->intent:""},{"question_reason",pending?pending->reason:""},{"message",result.message},{"outcome",outcomeName(result.outcome)},{"retry",runtime.controls().retry}}.dump()<<'\n';
+                if(!pending && result.cause==RuntimeCause::LLM_RATE_LIMIT)
+                    result.spokenAnswer="Well, what now? The provider hit a usage limit. I've kept our place. We can retry when it clears.";
+                if(!pending && result.outcome==RuntimeOutcome::COMPLETED){
+                    if(conversation.size()==4) conversation.erase(conversation.begin());
+                    conversation.push_back({{"user",Utf8::truncate(event.rawText,600,"conversation.user")},
+                                            {"nova",Utf8::truncate(result.answer.empty()?result.spokenAnswer:result.answer,900,"conversation.nova")}});
+                }
+                nlohmann::json payload{{"answer",result.answer.empty()?result.spokenAnswer:result.answer},
+                    {"question",pending?pending->intent:""},{"question_reason",pending?pending->reason:""},
+                    {"message",result.message},{"outcome",outcomeName(result.outcome)},
+                    {"conversational",result.conversational},{"retry",runtime.controls().retry},
+                    {"receipt",desktopWork.receipt(result,result.savedDraftPath)}};
+                if(pending && pending->reason=="MARKDOWN_DRAFT_REVIEW" && pending->context.contains("draft")) {
+                    payload["draft_review"]=pending->context.at("draft");
+                    payload["draft_review"]["id"]=pending->questionId;
+                }
+                std::cout<<"[OVERLAY_RESULT] "<<payload.dump()<<'\n';
             }
-            const auto control=supervisor.readControl(console,std::cout,result);
+            const auto afterSpeech=[&]{
+                if(overlay) speech.whenIdle([]{std::cout<<"\n[OVERLAY_LISTEN]\n"<<std::flush;});
+            };
+            const auto control=supervisor.readControl(console,std::cout,result,afterSpeech);
             speech.interrupt();
             if (control==SupervisorAction::QUIT) break;
             if (control==SupervisorAction::NEW_REQUEST) { keyboard=true; break; }

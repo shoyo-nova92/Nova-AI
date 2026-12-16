@@ -1,3 +1,4 @@
+param([byte[]]$ImageBytes, [switch]$IncludeRegions)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
 $null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Foundation, ContentType=WindowsRuntime]
@@ -15,7 +16,11 @@ function Wait-WindowsOperation($operation, [type]$resultType) {
 }
 
 $image = [System.IO.MemoryStream]::new()
-[Console]::OpenStandardInput().CopyTo($image)
+if ($ImageBytes) {
+    $image.Write($ImageBytes, 0, $ImageBytes.Length)
+} else {
+    [Console]::OpenStandardInput().CopyTo($image)
+}
 $image.Position = 0
 $stream = [System.IO.WindowsRuntimeStreamExtensions]::AsRandomAccessStream($image)
 $decoder = Wait-WindowsOperation ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
@@ -38,13 +43,40 @@ $lines = @(foreach ($line in $result.Lines) {
         $bottom = [Math]::Max($bottom, $bounds.Y + $bounds.Height)
     }
     if ($line.Text -and $line.Words.Count -gt 0) {
-        @{text=$line.Text.Substring(0, [Math]::Min(240, $line.Text.Length)); bounds=@(
+        $entry = @{text=$line.Text.Substring(0, [Math]::Min(240, $line.Text.Length)); bounds=@(
             [Math]::Round($left / $width, 3)
             [Math]::Round($top / $height, 3)
             [Math]::Round($right / $width, 3)
             [Math]::Round($bottom / $height, 3)
         )}
+        if ($IncludeRegions) {
+            # OCR can merge neighboring controls into a single line. Keep its text for
+            # context, and separate tightly spaced phrases for candidate click points.
+            $entry.regions = @(
+                $phrase = [Collections.Generic.List[string]]::new()
+                $groupLeft = $groupTop = $groupRight = $groupBottom = 0
+                foreach ($word in $line.Words) {
+                    $box = $word.BoundingRect
+                    $gap = $box.X - $groupRight
+                    if ($phrase.Count -and ($gap -gt [Math]::Max(5, $box.Height * 0.65) -or $gap -lt -2)) {
+                        @{text=($phrase -join ' ');bounds=@(($groupLeft/$width), ($groupTop/$height), ($groupRight/$width), ($groupBottom/$height))}
+                        $phrase.Clear()
+                    }
+                    if (!$phrase.Count) {
+                        $groupLeft = $box.X
+                        $groupTop = $box.Y
+                        $groupBottom = $box.Y + $box.Height
+                    }
+                    $phrase.Add($word.Text)
+                    $groupTop = [Math]::Min($groupTop, $box.Y)
+                    $groupRight = $box.X + $box.Width
+                    $groupBottom = [Math]::Max($groupBottom, $box.Y + $box.Height)
+                }
+                @{text=($phrase -join ' ');bounds=@(($groupLeft/$width), ($groupTop/$height), ($groupRight/$width), ($groupBottom/$height))}
+            )
+        }
+        $entry
     }
 })
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-[Console]::WriteLine((@{model='Windows OCR'; width=$width; height=$height; lines=$lines} | ConvertTo-Json -Depth 5 -Compress))
+@{model='Windows OCR'; width=$width; height=$height; lines=$lines} | ConvertTo-Json -Depth 5 -Compress

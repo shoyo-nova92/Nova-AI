@@ -35,7 +35,6 @@ add_executable(Nova
     src/primitive_registry.cpp
     src/application_resolver.cpp
     src/goal_decomposer.cpp
-    src/filesystem_path_policy.cpp
     src/filesystem_location_resolver.cpp
     src/primitive_execution_engine.cpp
     src/primitive_mapper.cpp
@@ -62,9 +61,10 @@ add_library(WorkflowKernel STATIC src/workflow_kernel.cpp src/semantic_evidence.
 target_include_directories(WorkflowKernel PUBLIC src)
 target_link_libraries(WorkflowKernel PUBLIC nlohmann_json::nlohmann_json)
 
-add_library(AdaptiveCoordinator STATIC src/adaptive_runtime.cpp)
+add_library(AdaptiveCoordinator STATIC src/adaptive_runtime.cpp src/filesystem_path_policy.cpp)
 target_include_directories(AdaptiveCoordinator PUBLIC src)
-target_link_libraries(AdaptiveCoordinator PUBLIC WorkflowKernel CURL::libcurl nlohmann_json::nlohmann_json)
+target_link_libraries(AdaptiveCoordinator PUBLIC WorkflowKernel CURL::libcurl nlohmann_json::nlohmann_json
+    PRIVATE shell32 ole32 uuid)
 
 target_link_libraries(Nova PRIVATE
     AdaptiveCoordinator
@@ -76,6 +76,8 @@ target_link_libraries(Nova PRIVATE
 
 include(CTest)
 if(BUILD_TESTING)
+    add_test(NAME DesktopOcrRegression COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/desktop_ocr_regression.ps1")
+    set_tests_properties(DesktopOcrRegression PROPERTIES TIMEOUT 20)
     add_executable(RuntimeRegression tests/runtime_regression.cpp src/primitive_mapper.cpp src/primitive_registry.cpp src/llm_client.cpp)
     target_link_libraries(RuntimeRegression PRIVATE AdaptiveCoordinator ole32)
     add_test(NAME RuntimeRegression COMMAND RuntimeRegression)

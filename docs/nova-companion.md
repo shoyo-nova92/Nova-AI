@@ -22,7 +22,7 @@ The bridge starts with Nova and ends with it. An enabled, paired extension recon
 
 To execute explicitly requested browser actions without approval prompts, set `NOVA_COMPANION_AUTOMATIC=1` in Nova's local `.env` and restart. Nova still checks that the tab and target match, and stops rather than replaying a possible submission when the result is unknown. Set the value to `0` to restore per-action approval.
 
-To give Nova permanent access to ordinary websites in this Brave profile, open the popup, click **Allow all websites**, and approve Brave's host-permission prompt. The popup displays **Access: all HTTP and HTTPS websites**. This setting is saved in the profile and applies to new sites without individual grants. To update an already loaded unpacked extension, use its **Reload** button on `brave://extensions`; do not remove and reinstall it, which clears its local settings. **Turn off all-site access** returns to individual grants. If Brave removes the broader permission, Nova immediately falls back to the narrower grants still available.
+To give Nova permanent access to ordinary websites in this Brave profile, open **Access options** in the popup, click **Allow all websites**, and approve Brave's host-permission prompt. The popup displays **Access: all HTTP and HTTPS websites**. This setting is saved in the profile and applies to new sites without individual grants. To update an already loaded unpacked extension, use its **Reload** button on `brave://extensions` to preserve its local settings. **Turn off all-site access** returns to individual grants. If Brave removes the broader permission, Nova immediately falls back to the narrower grants still available.
 
 ## Disable or remove
 
@@ -32,7 +32,7 @@ To give Nova permanent access to ordinary websites in this Brave profile, open t
 
 ## Visual OCR and background tabs
 
-Run `./tools/Setup-NovaOCR.ps1` once to install and verify PP-OCRv6 Medium in its own Python environment. Reload Companion at `brave://extensions` and accept the extension's debugger permission if prompted. Then select **Enable visual OCR** in the popup. Chromium requires this permission in the extension manifest. Nova can use `browser.ocr` when the DOM leaves a target ambiguous. The extension attaches only to the selected granted tab for its viewport capture and detaches afterward. Brave may display its debugging notice. Screenshots stay in memory on your machine. Recognized text may enter Nova's journal and its planning model context.
+Run `./tools/Setup-NovaOCR.ps1` once to install and verify PP-OCRv6 Medium in its own Python environment. Reload Companion at `brave://extensions` and accept the extension's debugger permission if prompted. Open **Access options** in the popup and select **Enable visual OCR**. Chromium requires this permission in the extension manifest. Nova can use `browser.ocr` when the DOM leaves a target ambiguous. The extension attaches only to the selected granted tab for its viewport capture and detaches afterward. Brave may display its debugging notice. Screenshots stay in memory on your machine. Recognized text may enter Nova's journal and its planning model context.
 
 Selecting a tab in Nova now leaves your current Brave tab in front. DOM actions and OCR can operate on an inactive loaded tab. Leave the target tab open and avoid editing the same page while Nova is acting on it. Brave can suspend or discard a tab, and some sites require native foreground input. OCR returns visible text and positions. Nova still needs a matching DOM control to act.
 

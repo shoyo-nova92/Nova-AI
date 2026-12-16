@@ -1,10 +1,14 @@
 """Nova desktop chat and its local runtime on Windows."""
 import ctypes as ct
 from ctypes import wintypes as wt
+from collections import deque
 import json
+import logging
+import math
 import os
 from pathlib import Path
 import queue
+import random
 import subprocess
 import sys
 import threading
@@ -12,6 +16,12 @@ import time
 import tkinter as tk
 from tkinter import ttk
 from uuid import UUID
+import winsound
+
+from desktop_feedback import CompletionNotification, WakeListener
+from desktop_metrics import DesktopMetrics, historical_planner_usage, model_attempt
+from desktop_orb import DesktopOrb
+from desktop_work import ActivityDrawer, TranscriptWork
 
 win = ct.windll.user32
 win.SetProcessDPIAware()
@@ -25,24 +35,43 @@ kernel.OpenEventW.restype = wt.HANDLE
 kernel.SetEvent.argtypes = [wt.HANDLE]
 kernel.SetEvent.restype = wt.BOOL
 kernel.CloseHandle.argtypes = [wt.HANDLE]
+win.CreateIcon.argtypes = (wt.HINSTANCE, ct.c_int, ct.c_int, wt.BYTE, wt.BYTE, ct.c_char_p, ct.c_char_p)
+win.CreateIcon.restype = wt.HICON
+win.SendMessageW.argtypes = (wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
+win.SendMessageW.restype = ct.c_ssize_t
+win.DestroyIcon.argtypes = (wt.HICON,)
 
-SURFACE = "#eef3f9"
+SURFACE = "#f2f6f7"
 PAPER = "#ffffff"
-HEADER = "#152944"
-INK = "#142a42"
-MUTED = "#4b6078"
-LINE = "#ccd7e5"
-BLUE = "#235b97"
-PALE_BLUE = "#e9f2fc"
+CHAMPAGNE = "#e9f0f1"
+GOLD = "#deefec"
+ROSE = "#a7d8d3"
+TAUPE = "#89a6aa"
+INK = "#152a31"
+MUTED = "#495f67"
+LINE = "#c7d7da"
+ACCENT = "#176961"
+READY = "#136b60"
+PALE_ROSE = "#e2edee"
+CHAT_SURFACE = "#f8fbfb"
+ERROR = "#874318"
 TEXT_FONT = ("Segoe UI", 12)
-MIC_ICON, STOP_ICON, SEND_ICON = "", "", ""
-DARK_COLORS = {SURFACE:"#101924", PAPER:"#182535", HEADER:"#0b1725",
-               INK:"#e6f1fd", MUTED:"#a6bbd1", LINE:"#33485e",
-               BLUE:"#83c6ff", PALE_BLUE:"#223d58"}
+MIC_ICON, STOP_ICON, SEND_ICON = "", "", "↑"
+DARK_COLORS = {
+    SURFACE: "#0A0D1A", PAPER: "#121625", CHAMPAGNE: "#0A0D1A",
+    GOLD: "#353258", ROSE: "#D9D2FA", TAUPE: "#726C9C",
+    INK: "#F1EEFA", MUTED: "#ACAAC3", LINE: "#292D44",
+    ACCENT: "#C0B2FF", READY: "#B5DCCF", PALE_ROSE: "#15192C",
+    CHAT_SURFACE: "#0A0D1A", ERROR: "#F0BC79",
+}
+POINTER_FPS = 120
+POINTER_DURATION = 0.16
 
-PROTOCOL = ("[OVERLAY_READY] ", "[OVERLAY_RESULT] ", "[OVERLAY_PHONE] ",
-            "[OVERLAY_RESET] ", "[OVERLAY_ACTION] ", "[OVERLAY_MOVE] ", "[OVERLAY_CLICK] ")
+PROTOCOL = ("[OVERLAY_READY] ", "[OVERLAY_RESULT] ", "[OVERLAY_PHONE] ", "[OVERLAY_ACTIVITY] ",
+            "[OVERLAY_RESET] ", "[OVERLAY_ACTION] ", "[OVERLAY_MOVE] ", "[OVERLAY_CLICK] ",
+            "[OVERLAY_LISTEN]")
 PROGRESS = ("[EXPLORING] ", "[STRATEGY_CHANGED] ", "[DEPENDENCY_RETRY] ", "[PAUSE_REQUESTED] ")
+PLANNER_REQUEST = "[PLANNER_IO] "
 
 
 class VirtualDesktopManager:
@@ -91,22 +120,35 @@ class GuiInfo(ct.Structure):
     ] + [("rect", wt.RECT)]
 
 
-def typing():
-    info = GuiInfo()
-    info.size = ct.sizeof(info)
-    if not win.GetGUIThreadInfo(0, ct.byref(info)):
-        return False
-    name = ct.create_unicode_buffer(256)
-    if info.focus:
-        win.GetClassNameW(wt.HWND(info.focus), name, 256)
-    return bool(info.caret) or "edit" in name.value.lower()
+def motion_enabled():
+    enabled = wt.BOOL()
+    return bool(win.SystemParametersInfoW(0x1042, 0, ct.byref(enabled), 0) and enabled.value)
+
+
+def blend_window_frame(hwnd, background, foreground, dark):
+    set_attribute = ct.windll.dwmapi.DwmSetWindowAttribute
+    set_attribute.argtypes = (wt.HWND, wt.DWORD, ct.c_void_p, wt.DWORD)
+    set_attribute.restype = wt.LONG
+    def color_ref(color):
+        return int.from_bytes(bytes.fromhex(color[1:]), "little")
+    # Keep Windows' caption controls, caption dragging, resizing and Snap.
+    for attribute, value in ((20, int(dark)), (34, 0xFFFFFFFE),
+                             (35, color_ref(background)), (36, color_ref(foreground))):
+        data = wt.DWORD(value)
+        set_attribute(hwnd, attribute, ct.byref(data), ct.sizeof(data))
+
+
+def transparent_caption_icon():
+    # Monochrome icon masks: AND 1 and XOR 0 leave the caption pixels untouched.
+    return win.CreateIcon(None, 32, 32, 1, 1, b"\xff" * 128, b"\x00" * 128)
 
 
 class Overlay:
     def __init__(self, exe):
         self.root = r = tk.Tk()
-        r.title("Nova")
-        r.geometry("900x650")
+        r.title("")
+        self.caption_icon = transparent_caption_icon()
+        r.geometry("1060x680")
         r.minsize(570, 440)
         r.configure(bg=SURFACE)
         r.protocol("WM_DELETE_WINDOW", self.close)
@@ -115,22 +157,44 @@ class Overlay:
         self.events = queue.Queue()
         self.state = "starting"
         self.reset_event = None
+        self.pause_event = None
+        self.pause_requested = False
+        self.handoff_requested = False
         self.reset_forwarded = False
         self.question_reason = ""
         self.phone_busy = False
+        self.phone_awaiting = False
+        self.phone_paused = False
         self.activity = {"local": "", "phone": ""}
+        self.metrics = DesktopMetrics()
+        self.usage_average = None
+        self.usage_samples = None
+        self.usage_fraction = 0.0
+        self.usage_target = 0.0
+        self.animate_usage = motion_enabled()
         self.stop = None
-        self.model = None
+        self.models = {}
+        self.model_lock = threading.Lock()
+        self.voice_session = False
+        self.voice_waiting = False
+        self.voice_retry = False
+        self.thinking_timer = None
+        self.thinking_played = False
+        self.last_greeting = None
+        self.pending_voice_cue = None
         self.visible = False
         self.closing = False
         self.previous = None
         self.down = set()
-        self.tap = 0
+        self.tap = None
         self.target = None
         self.position = None
-        self.animation = 0
+        self.pointer_timer = None
+        self.raise_timer = None
 
+        self.wake = WakeListener(lambda tag, data: self.events.put((tag, data)))
         self.build_chat()
+        threading.Thread(target=self.load_usage_history, daemon=True).start()
         self.pointer = tk.Toplevel(r)
         self.pointer.withdraw()
         self.pointer.overrideredirect(True)
@@ -150,109 +214,274 @@ class Overlay:
             self.set_state("offline")
         else:
             threading.Thread(target=self.read, daemon=True).start()
+            threading.Thread(target=self.prepare_voice, args=(exe,), daemon=True).start()
         self.hook_keyboard()
         self.show()
-        r.after(35, self.tick)
+        self.notification = CompletionNotification(self.window_handle())
+        self.tick_timer = r.after(35, self.tick)
 
     def build_chat(self):
         r = self.root
+        r.rowconfigure(0, weight=1)
+        r.columnconfigure(1, weight=1)
         style = ttk.Style(r)
         style.theme_use("clam")
-        style.configure("Nova.TButton", background=PAPER, foreground=INK,
-                        bordercolor=LINE, font=("Segoe UI Semibold", 10), padding=(13, 7))
-        style.map("Nova.TButton", background=[("active", PALE_BLUE), ("disabled", SURFACE)],
-                  foreground=[("disabled", "#7a8ca0")])
-        style.configure("Send.TButton", background=BLUE, foreground=PAPER,
-                        bordercolor=BLUE, font=("Segoe UI Semibold", 10), padding=(18, 7))
-        style.map("Send.TButton", background=[("active", "#174775"), ("disabled", "#d7e1ee")],
-                  foreground=[("disabled", MUTED)])
+        for name in ("Nova.TButton", "Rail.TButton"):
+            style.configure(name, font=("Segoe UI Semibold", 10), padding=(12, 7))
+        style.configure("Mic.TButton", font=("Segoe MDL2 Assets", 14), padding=(9, 6))
+        style.configure("Send.TButton", font=("Segoe UI Semibold", 14), padding=(9, 4))
 
-        header = tk.Frame(r, bg=HEADER, padx=25, pady=15)
-        header.pack(fill="x")
-        tk.Label(header, text="Nova", bg=HEADER, fg=PAPER,
-                 font=("Segoe UI Semibold", 26)).pack(side="left")
-        self.phone_status = tk.StringVar()
-        tk.Label(header, textvariable=self.phone_status, bg=HEADER, fg="#b9d1ed",
-                 font=("Segoe UI", 10)).pack(side="left", padx=(15, 0))
-        controls = tk.Frame(header, bg=HEADER)
-        controls.pack(side="right")
+        rail = self.rail = tk.Frame(r, bg=CHAMPAGNE, width=204)
+        rail.grid(row=0, column=0, sticky="nsew")
+        rail.grid_propagate(False)
+        rail.columnconfigure(0, weight=1)
+        rail.rowconfigure(7, weight=1)
+        tk.Frame(rail, bg=LINE, width=1).grid(row=0, column=1, rowspan=9, sticky="ns")
+        tk.Label(rail, text="Nova", bg=CHAMPAGNE, fg=INK, font=("Segoe UI Semibold", 23)
+                 ).grid(row=0, column=0, padx=17, pady=(19, 12), sticky="w")
+        self.new = ttk.Button(rail, text="Start fresh", style="Rail.TButton", command=self.start_fresh)
+        self.new.grid(row=1, column=0, sticky="ew", padx=17)
+
+        tk.Frame(rail, bg=LINE, height=1).grid(row=2, column=0, sticky="ew", padx=17, pady=(19, 15))
+        status = tk.Frame(rail, bg=CHAMPAGNE)
+        status.grid(row=3, column=0, sticky="ew", padx=17)
+        status.columnconfigure(1, weight=1)
+        tk.Label(status, text="Status", bg=CHAMPAGNE, fg=MUTED, font=("Segoe UI Semibold", 9)
+                 ).grid(row=0, column=0, columnspan=2, sticky="w")
         self.status = tk.StringVar(value="Starting")
-        tk.Label(controls, textvariable=self.status, bg=HEADER, fg="#e4edf8",
-                 font=("Segoe UI Semibold", 10)).pack(side="left", padx=(0, 15))
-        self.new = ttk.Button(controls, text="Start fresh", style="Nova.TButton", command=self.start_fresh)
-        self.new.pack(side="left")
-        self.dark = False
-        self.theme_button = ttk.Button(controls, text="Dark mode", style="Nova.TButton", command=self.toggle_theme)
-        self.theme_button.pack(side="left", padx=(8, 0))
-        self.new.state(["disabled"])
+        self.status_dot = tk.Canvas(status, width=9, height=9, bg=CHAMPAGNE, highlightthickness=0)
+        self.status_dot.grid(row=1, column=0, sticky="w", padx=(1, 7), pady=(4, 1))
+        self.status_indicator = self.status_dot.create_oval(1, 1, 8, 8, fill=ACCENT, outline="")
+        self.status_label = tk.Label(status, textvariable=self.status, bg=CHAMPAGNE, fg=ACCENT,
+                                     font=("Segoe UI Semibold", 11), wraplength=144, justify="left")
+        self.status_label.grid(row=1, column=1, sticky="w", pady=(4, 1))
+        self.activity_text = tk.StringVar()
+        self.activity_label = tk.Label(status, textvariable=self.activity_text, bg=CHAMPAGNE, fg=INK,
+                                       font=("Segoe UI", 9), justify="left", wraplength=161)
+        self.activity_label.grid(row=2, column=0, columnspan=2, sticky="w", pady=(2, 6))
+        self.activity_label.grid_remove()
+        self.wake_status = tk.StringVar(value="Starting Hey Nova")
+        self.wake_label = tk.Label(status, textvariable=self.wake_status, bg=CHAMPAGNE, fg=MUTED,
+                                   font=("Segoe UI", 9), wraplength=161, justify="left")
+        self.wake_label.grid(row=3, column=0, columnspan=2, sticky="w")
+        self.phone_status = tk.StringVar()
+        self.phone_label = tk.Label(status, textvariable=self.phone_status, bg=CHAMPAGNE, fg=MUTED,
+                                    font=("Segoe UI", 9))
+        self.phone_label.grid(row=4, column=0, columnspan=2, sticky="w", pady=(2, 0))
+        self.phone_label.grid_remove()
+        self.phone_status.trace_add("write", lambda *_: self.phone_label.grid() if self.phone_status.get()
+                                    else self.phone_label.grid_remove())
 
-        main = tk.Frame(r, bg=SURFACE, padx=24, pady=18)
-        main.pack(fill="both", expand=True)
+        tk.Frame(rail, bg=LINE, height=1).grid(row=4, column=0, sticky="ew", padx=17, pady=(16, 13))
+        tk.Label(rail, text="Session model usage", bg=CHAMPAGNE, fg=MUTED, font=("Segoe UI Semibold", 9)
+                 ).grid(row=5, column=0, padx=17, sticky="w")
+        meter = tk.Frame(rail, bg=CHAMPAGNE)
+        meter.grid(row=6, column=0, sticky="ew", padx=17, pady=(5, 7))
+        self.usage_text = tk.StringVar(value="Loading task history…")
+        tk.Label(meter, textvariable=self.usage_text, bg=CHAMPAGNE, fg=INK, anchor="w",
+                 font=("Segoe UI", 9)).pack(fill="x")
+        self.usage_bar = tk.Canvas(meter, bg=CHAMPAGNE, height=10, highlightthickness=0)
+        self.usage_bar.pack(fill="x", pady=(4, 1))
+        self.usage_track = self.usage_bar.create_rectangle(0, 2, 0, 8, width=0)
+        self.usage_fill = self.usage_bar.create_rectangle(0, 2, 0, 8, width=0)
+        self.usage_bar.bind("<Configure>", lambda _event: self.draw_usage_bar())
+        models = tk.Frame(rail, bg=CHAMPAGNE)
+        models.grid(row=7, column=0, sticky="nsew", padx=(17, 10), pady=(0, 8))
+        models.columnconfigure(0, weight=1)
+        models.columnconfigure(1, minsize=12)
+        models.rowconfigure(0, weight=1)
+        self.model_list = tk.Text(models, width=1, height=1, wrap="word", font=("Segoe UI", 10),
+                                  bg=CHAMPAGNE, fg=MUTED, borderwidth=0, relief="flat",
+                                  highlightthickness=1, highlightbackground=CHAMPAGNE,
+                                  highlightcolor=TAUPE, padx=0, pady=1, cursor="arrow",
+                                  state="disabled", takefocus=True)
+        self.model_list.grid(row=0, column=0, sticky="nsew")
+        model_scroll = ttk.Scrollbar(models, orient="vertical", command=self.model_list.yview)
+        model_scroll.grid(row=0, column=1, sticky="ns")
+
+        def update_model_scroll(first, last):
+            model_scroll.set(first, last)
+            if float(first) <= 0 and float(last) >= 1:
+                model_scroll.grid_remove()
+            else:
+                model_scroll.grid()
+
+        self.model_list.configure(yscrollcommand=update_model_scroll)
+        self.model_list.tag_configure("model", font=("Segoe UI Semibold", 10), spacing1=3)
+        self.model_list.tag_configure("count", font=("Consolas", 9), spacing3=5)
+        self.model_list.tag_configure("empty", font=("Segoe UI", 9))
+        self.dashboard_rows = None
+        self.dashboard_time = None
+
+        self.dark = True
+        self.theme_button = ttk.Button(rail, text="Light mode", style="Rail.TButton",
+                                       command=self.toggle_theme)
+        self.theme_button.grid(row=8, column=0, sticky="w", padx=17, pady=(0, 16))
+
+        main = tk.Frame(r, bg=SURFACE)
+        main.grid(row=0, column=1, sticky="nsew")
         main.columnconfigure(0, weight=1)
         main.rowconfigure(0, weight=1)
-        conversation = tk.Frame(main, bg=PAPER, highlightthickness=1, highlightbackground=LINE)
-        conversation.grid(row=0, column=0, sticky="nsew")
-        conversation.rowconfigure(0, weight=1)
-        conversation.columnconfigure(0, weight=1)
-        self.chat = tk.Text(conversation, wrap="word", font=TEXT_FONT,
-                            bg=PAPER, fg=INK, padx=22, pady=15,
-                            bd=0, highlightthickness=0, cursor="xterm", state="disabled")
-        scroll = ttk.Scrollbar(conversation, orient="vertical", command=self.chat.yview)
-        self.chat.configure(yscrollcommand=scroll.set)
+        self.stage = stage = tk.Frame(main, bg=SURFACE)
+        stage.grid(row=0, column=0, sticky="nsew", padx=28, pady=(21, 18))
+        stage.columnconfigure(0, weight=1)
+        stage.rowconfigure(2, weight=1)
+
+        header = tk.Frame(stage, bg=SURFACE)
+        header.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        header.columnconfigure((0, 2), weight=1, uniform="header_sides")
+        self.activity_button = ttk.Button(header, text="Activity", style="Nova.TButton",
+                                           command=self.toggle_activity_drawer)
+        self.activity_button.grid(row=1, column=0, sticky="w")
+        self.orb = DesktopOrb(header, background=SURFACE, accent=ACCENT, motion=motion_enabled)
+        self.orb.grid(row=0, column=1, rowspan=3)
+        self.orb.bind("<<NovaOrbTracking>>", self.orb_tracking)
+        self.task_time = tk.StringVar(value="—")
+        self.task_time_status = tk.StringVar(value="No task")
+        tk.Label(header, text="Task time", bg=SURFACE, fg=MUTED, font=("Segoe UI Semibold", 9)
+                 ).grid(row=0, column=2, sticky="se")
+        tk.Label(header, textvariable=self.task_time, bg=SURFACE, fg=INK,
+                 font=("Consolas", 22), width=9, anchor="e").grid(row=1, column=2, sticky="e")
+        tk.Label(header, textvariable=self.task_time_status, bg=SURFACE, fg=MUTED,
+                 font=("Segoe UI", 9)).grid(row=2, column=2, sticky="ne")
+
+        self.activity_drawer = ActivityDrawer(stage, style="Nova.TButton", background=PAPER,
+                                               foreground=INK, secondary=MUTED, border=LINE,
+                                               pause=self.pause_work, take_over=self.take_over_work,
+                                               resume=self.resume_work)
+        self.activity_drawer.grid(row=1, column=0, sticky="ew", pady=(0, 10))
+        self.activity_drawer.grid_remove()
+        self.welcome_panel = tk.Frame(stage, bg=CHAT_SURFACE)
+        self.welcome_panel.grid(row=2, column=0, sticky="nsew", pady=(0, 12))
+        self.welcome_panel.columnconfigure(0, weight=1)
+        self.welcome_panel.rowconfigure(0, weight=1)
+        invitation = tk.Frame(self.welcome_panel, bg=CHAT_SURFACE)
+        invitation.grid(row=0, column=0)
+        heading = tk.Label(invitation, text="What can I help you do?", bg=CHAT_SURFACE, fg=INK,
+                           font=("Segoe UI Semibold", 26), justify="center")
+        heading.pack()
+        intro = tk.Label(invitation, text="Type a request or say “Hey Nova”.",
+                         bg=CHAT_SURFACE, fg=MUTED, font=("Segoe UI", 11), justify="center")
+        intro.pack(pady=(4, 15))
+        starters = tk.Frame(invitation, bg=CHAT_SURFACE)
+        starters.pack()
+        for title, draft in (("Summarize a page", "Summarize the page in my active browser tab."),
+                             ("Find a file", "Help me find a file named ")):
+            ttk.Button(starters, text=title, style="Nova.TButton",
+                       command=lambda prompt=draft: self.fill_starter(prompt)).pack(side="left", padx=4)
+
+        def fit_stage(event):
+            compact = event.height < 540
+            gutter = max(15, min(28, event.width // 20), (event.width - 860) // 2)
+            stage.grid_configure(padx=gutter, pady=(13, 11) if compact else (21, 18))
+            rail.configure(width=184 if r.winfo_width() < 720 else 204)
+            if self.welcome:
+                heading.configure(font=("Segoe UI Semibold", 20 if event.width < 520 or compact else 26))
+                intro.pack_configure(pady=(3, 9) if compact else (4, 15))
+            self.box.configure(height=1 if compact else 2)
+
+        main.bind("<Configure>", fit_stage)
+
+        self.conversation = tk.Frame(stage, bg=CHAT_SURFACE)
+        self.conversation.grid(row=2, column=0, sticky="nsew", pady=(0, 12))
+        self.conversation.grid_remove()
+        self.conversation.rowconfigure(0, weight=1)
+        self.conversation.columnconfigure(0, weight=1)
+        self.chat = tk.Text(self.conversation, wrap="word", font=TEXT_FONT, width=1, height=1,
+                            bg=CHAT_SURFACE, fg=INK, padx=18, pady=11, bd=0,
+                            highlightthickness=1, highlightbackground=CHAT_SURFACE, highlightcolor=TAUPE,
+                            cursor="xterm", state="disabled", takefocus=True)
+        scroll = ttk.Scrollbar(self.conversation, orient="vertical", command=self.chat.yview)
         self.chat.grid(row=0, column=0, sticky="nsew")
         scroll.grid(row=0, column=1, sticky="ns")
-        self.chat.tag_configure("role", foreground=BLUE, font=("Segoe UI Semibold", 10),
-                                spacing1=6, spacing3=4)
-        self.chat.tag_configure("text", spacing2=3, spacing3=12)
-        self.chat.tag_configure("welcome", foreground=MUTED, font=("Segoe UI", 15), spacing1=12)
-        self.welcome = True
-        self.chat.configure(state="normal")
-        self.chat.insert("1.0", "What would you like Nova to do?", "welcome")
-        self.chat.configure(state="disabled")
 
-        compose = tk.Frame(main, bg=SURFACE)
-        compose.grid(row=1, column=0, sticky="ew", pady=(14, 0))
+        def update_scrollbar(first, last):
+            scroll.set(first, last)
+            if float(first) == 0 and float(last) == 1:
+                scroll.grid_remove()
+            elif not scroll.winfo_ismapped():
+                scroll.grid()
+
+        self.chat.configure(yscrollcommand=update_scrollbar)
+        self.chat.tag_configure("role", foreground=ACCENT, font=("Segoe UI Semibold", 10),
+                                spacing1=10, spacing3=4)
+        self.chat.tag_configure("text", spacing2=4, spacing3=15)
+        self.chat.tag_configure("outgoing", lmargin1=15, lmargin2=15, rmargin=8)
+        self.work = TranscriptWork(self.chat, self.work_notice, self.answer_draft_review, self.work_palette)
+        self.welcome = True
+
+        self.composer = compose = tk.Frame(stage, bg=PAPER, padx=12, pady=9,
+                                          highlightthickness=1, highlightbackground=TAUPE)
+        compose.grid(row=3, column=0, sticky="ew")
         compose.columnconfigure(0, weight=1)
         self.prompt_title = tk.StringVar(value="Message Nova")
-        tk.Label(compose, textvariable=self.prompt_title, bg=SURFACE, fg=INK,
-                 font=("Segoe UI Semibold", 11)).grid(row=0, column=0, sticky="w", pady=(0, 5))
-        self.activity_text = tk.StringVar()
-        activity_label = tk.Label(compose, textvariable=self.activity_text, bg=PALE_BLUE, fg=INK,
-                                  font=("Segoe UI Semibold", 10), padx=10, pady=6,
-                                  anchor="w", justify="left")
-        activity_label.grid(row=1, column=0, sticky="ew", pady=(0, 5))
-        activity_label.grid_remove()
-        self.activity_label = activity_label
-        compose.bind("<Configure>", lambda event: activity_label.configure(wraplength=max(1, event.width - 20)))
-        self.box = tk.Text(compose, width=1, height=3, wrap="word", undo=True, font=TEXT_FONT,
-                           bg=PAPER, fg=INK, insertbackground=INK, relief="flat", padx=11, pady=8,
-                           highlightthickness=1, highlightbackground=LINE, highlightcolor=BLUE)
-        self.box.grid(row=2, column=0, sticky="ew")
+        tk.Label(compose, textvariable=self.prompt_title, bg=PAPER, fg=INK,
+                 font=("Segoe UI Semibold", 10)).grid(row=0, column=0, sticky="w")
+        self.box = tk.Text(compose, width=1, height=2, wrap="word", undo=True, font=TEXT_FONT,
+                           bg=PAPER, fg=INK, insertbackground=INK, relief="flat", bd=0,
+                           padx=2, pady=5, highlightthickness=0)
+        self.box.grid(row=1, column=0, sticky="ew")
         self.box.bind("<Return>", self.enter)
+        self.box.bind("<Tab>", self.tab_from_composer)
+        self.box.bind("<Shift-Tab>", self.tab_from_composer)
+        self.box.bind("<ISO_Left_Tab>", self.tab_from_composer)
         self.box.bind("<<Modified>>", self.draft_changed)
+        self.box.bind("<FocusIn>", lambda _event: self.update_composer_border())
+        self.box.bind("<FocusOut>", lambda _event: self.update_composer_border())
 
-        toolbar = tk.Frame(compose, bg=SURFACE)
-        toolbar.grid(row=3, column=0, sticky="ew", pady=(8, 0))
+        toolbar = tk.Frame(compose, bg=PAPER)
+        toolbar.grid(row=2, column=0, sticky="ew")
         self.info = tk.StringVar(value="Shift+Enter for a new line")
-        tk.Label(toolbar, textvariable=self.info, bg=SURFACE, fg=MUTED,
-                 font=("Segoe UI", 10), wraplength=250,
-                 justify="left").pack(side="left")
-        style.configure("Mic.TButton", font=("Segoe MDL2 Assets", 15), padding=(12, 9))
-        style.configure("Send.TButton", font=("Segoe MDL2 Assets", 15), padding=(12, 9))
-        self.send_button = ttk.Button(toolbar, text=SEND_ICON, command=self.send, style="Send.TButton")
+        self.info_label = tk.Label(toolbar, textvariable=self.info, bg=PAPER, fg=MUTED,
+                                   font=("Segoe UI", 9), wraplength=170, justify="left")
+        self.mic = ttk.Button(toolbar, text=MIC_ICON, width=3, command=self.dictate, style="Mic.TButton")
+        self.send_button = ttk.Button(toolbar, text=SEND_ICON, width=3, command=self.send, style="Send.TButton")
         self.send_button.pack(side="right")
-        self.mic = ttk.Button(toolbar, text=MIC_ICON, command=self.dictate, style="Mic.TButton")
-        self.mic.pack(side="right", padx=(0, 8))
-        self.retry = ttk.Button(toolbar, text="Retry", command=self.retry_request, style="Nova.TButton")
-        for button, hint in ((self.mic, "Start or stop dictation"), (self.send_button, "Send message · Enter")):
+        self.mic.pack(side="right", padx=(0, 6))
+        self.retry = ttk.Button(toolbar, text="Retry", width=6, command=self.retry_request, style="Nova.TButton")
+        self.info_label.pack(side="left")
+        for button, hint in ((self.mic, "Start or stop dictation"), (self.send_button, "Send message (Enter)")):
             button.bind("<Enter>", lambda _event, text=hint: self.show_button_hint(text))
             button.bind("<Leave>", lambda _event, text=hint: self.clear_button_hint(text))
             button.bind("<FocusIn>", lambda _event, text=hint: self.show_button_hint(text))
             button.bind("<FocusOut>", lambda _event, text=hint: self.clear_button_hint(text))
-        self.set_state("starting")
         self.theme_options = []
         self.collect_theme_options(r)
         self.apply_theme()
+        self.refresh_dashboard()
+        self.set_state("starting")
+
+    def fill_starter(self, prompt):
+        if not self.draft():
+            self.box.insert("1.0", prompt)
+            self.box.mark_set("insert", "end-1c")
+        self.box.focus_set()
+
+    def tab_from_composer(self, event):
+        if event.state & 1:
+            self.box.tk_focusPrev().focus_set()
+        else:
+            self.box.tk_focusNext().focus_set()
+        return "break"
+
+    def color(self, value):
+        return DARK_COLORS.get(value, value) if self.dark else value
+
+    def work_palette(self):
+        return {
+            "chat": self.color(CHAT_SURFACE), "card": self.color(PAPER),
+            "line": self.color(LINE), "ink": self.color(INK),
+            "accent": self.color(ACCENT), "selection": self.color(ROSE),
+            "selection_ink": INK,
+        }
+
+    def work_notice(self, text):
+        self.info.set(text)
+
+    def update_composer_border(self):
+        border = ACCENT if self.root.focus_get() == self.box else TAUPE
+        self.composer.configure(highlightbackground=self.color(border))
+
 
     def show_button_hint(self, hint):
         if not self.stop and self.info.get() == "Shift+Enter for a new line":
@@ -266,7 +495,7 @@ class Overlay:
         for option in ("background", "foreground", "insertbackground", "highlightbackground", "highlightcolor"):
             if option in widget.keys():
                 color = widget.cget(option)
-                if color in DARK_COLORS and not (option == "foreground" and color == PAPER):
+                if color in DARK_COLORS:
                     self.theme_options.append((widget, option, color))
         for child in widget.winfo_children():
             self.collect_theme_options(child)
@@ -276,24 +505,95 @@ class Overlay:
         self.apply_theme()
 
     def apply_theme(self):
-        palette = DARK_COLORS if self.dark else {}
-        color = lambda value: palette.get(value, value)
+        color = self.color
         for widget, option, original in self.theme_options:
             widget.configure(**{option: color(original)})
-        self.chat.tag_configure("role", foreground=color(BLUE))
-        self.chat.tag_configure("welcome", foreground=color(MUTED))
+        self.chat.tag_configure("role", foreground=color(ACCENT))
+        self.chat.tag_configure("outgoing", background=color(PALE_ROSE))
+        self.work.apply_theme()
+        self.model_list.tag_configure("model", foreground=color(INK))
+        self.model_list.tag_configure("count", foreground=color(MUTED))
+        self.orb.paint(color(SURFACE), color(ACCENT))
+        self.usage_bar.itemconfigure(self.usage_track, fill=color(LINE))
+        self.usage_bar.itemconfigure(self.usage_fill, fill=color(ACCENT))
+        blend_window_frame(self.window_handle(), color(SURFACE), color(INK), self.dark)
+        for widget in (self.chat, self.box, self.model_list):
+            widget.configure(selectbackground=color(ROSE), selectforeground=INK)
         style = ttk.Style(self.root)
-        for name in ("Nova.TButton", "Mic.TButton"):
-            style.configure(name, background=color(PAPER), foreground=color(INK), bordercolor=color(LINE))
-            style.map(name, background=[("active", color(PALE_BLUE)), ("disabled", color(SURFACE))],
-                      foreground=[("disabled", color(MUTED))])
-        style.configure("Send.TButton", background=color(BLUE), foreground="#101924" if self.dark else PAPER,
-                        bordercolor=color(BLUE))
-        style.map("Send.TButton", background=[("active", "#acd9ff" if self.dark else "#174775"),
-                  ("disabled", color(LINE))], foreground=[("disabled", color(MUTED))])
+        for name, base in (("Nova.TButton", SURFACE), ("Rail.TButton", CHAMPAGNE), ("Mic.TButton", PAPER)):
+            style.configure(name, background=color(base), foreground=color(INK), bordercolor=color(TAUPE),
+                            lightcolor=color(base), darkcolor=color(base), focuscolor=color(ACCENT))
+            style.map(name, background=[("pressed", color(GOLD)), ("active", color(PALE_ROSE))],
+                      foreground=[("disabled", color(MUTED))],
+                      bordercolor=[("focus", color(ACCENT)), ("disabled", color(LINE))])
+        send_ink = SURFACE if self.dark else PAPER
+        style.configure("Send.TButton", background=color(ACCENT), foreground=send_ink,
+                        bordercolor=color(ACCENT), lightcolor=color(ACCENT), darkcolor=color(ACCENT),
+                        focuscolor=send_ink)
+        style.map("Send.TButton", background=[("disabled", color(PALE_ROSE)), ("active", color(READY))],
+                  bordercolor=[("disabled", color(LINE)), ("focus", color(INK))],
+                  foreground=[("disabled", color(MUTED))])
         style.configure("Vertical.TScrollbar", background=color(LINE), troughcolor=color(SURFACE),
-                        bordercolor=color(SURFACE), arrowcolor=color(INK))
+                        bordercolor=color(SURFACE), lightcolor=color(LINE), darkcolor=color(LINE),
+                        arrowcolor=color(MUTED), width=12)
+        style.map("Vertical.TScrollbar", background=[("active", color(TAUPE))])
         self.theme_button.configure(text="Light mode" if self.dark else "Dark mode")
+        self.update_composer_border()
+        self.update_status_color()
+
+    def refresh_dashboard(self):
+        self.refresh_usage()
+        timer = self.metrics.timer()
+        if timer != self.dashboard_time:
+            self.dashboard_time = timer
+            self.task_time.set(timer[0])
+            self.task_time_status.set(timer[1])
+        rows = self.metrics.rows()
+        if rows == self.dashboard_rows:
+            return
+        self.dashboard_rows = rows
+        scroll = self.model_list.yview()[0]
+        self.model_list.configure(state="normal")
+        self.model_list.delete("1.0", "end")
+        if not rows:
+            self.model_list.insert("end", "No model activity yet", "empty")
+        for model, count, failures in rows:
+            self.model_list.insert("end", model + "\n", "model")
+            detail = f"{count} / {failures} failed" if failures else count
+            self.model_list.insert("end", detail + "\n", "count")
+        self.model_list.configure(state="disabled")
+        self.model_list.yview_moveto(scroll)
+
+    def load_usage_history(self):
+        root = Path(__file__).resolve().parents[1]
+        baseline = historical_planner_usage(root / "logs", root / "local" / "archives")
+        self.events.put(("usage-history", baseline))
+
+    def refresh_usage(self):
+        count = self.metrics.planner_count()
+        average = self.usage_average
+        if self.usage_samples is None:
+            label = "Loading task history…"
+        elif not average:
+            label = f"Planner · {count} · no baseline"
+        else:
+            label = f"Planner · {count} / {average:.1f} avg"
+        if self.usage_text.get() != label:
+            self.usage_text.set(label)
+        self.usage_target = min(1, count / average) if average else 0
+        if self.usage_fraction != self.usage_target:
+            gap = self.usage_target - self.usage_fraction
+            self.usage_fraction = (self.usage_fraction + gap * .24
+                                   if self.animate_usage and abs(gap) > .005 else self.usage_target)
+            self.draw_usage_bar()
+
+    def draw_usage_bar(self):
+        width = self.usage_bar.winfo_width()
+        self.usage_bar.coords(self.usage_track, 0, 2, width, 8)
+        self.usage_bar.coords(self.usage_fill, 0, 2, width * self.usage_fraction, 8)
+
+    def orb_tracking(self, _event=None):
+        self.info.set("Orb follows your cursor" if self.orb.tracking else "Orb tracking off")
 
     def append(self, role, text):
         if not text or not text.strip():
@@ -301,20 +601,26 @@ class Overlay:
         at_bottom = self.chat.yview()[1] >= 0.995
         self.chat.configure(state="normal")
         if self.welcome:
-            self.chat.delete("1.0", "end")
             self.welcome = False
-        self.chat.insert("end", role + "\n", "role")
-        self.chat.insert("end", text.rstrip() + "\n", "text")
+            self.welcome_panel.grid_remove()
+            self.conversation.grid()
+        role_tags = ("role", "outgoing") if role.startswith("You") else ("role",)
+        message_tags = ("text", "outgoing") if role.startswith("You") else ("text",)
+        self.chat.insert("end", role + "\n", role_tags)
+        self.chat.insert("end", text.rstrip() + "\n", message_tags)
         self.chat.configure(state="disabled")
         if at_bottom:
             self.chat.see("end")
 
     def set_state(self, state, retry=False):
         self.state = state
+        if state != "question":
+            self.work.deactivate_review()
+        self.update_wake()
         self.refresh_activity()
         self.prompt_title.set("Answer Nova" if state == "question" else "Message Nova")
         if retry and state in ("result", "question"):
-            self.retry.pack(side="right", padx=(0, 8))
+            self.retry.pack(side="right", before=self.info_label, padx=(0, 6))
         else:
             self.retry.pack_forget()
         self.update_send()
@@ -332,6 +638,7 @@ class Overlay:
         else:
             detail = ""
         self.status.set("Working" if self.phone_busy and self.state not in ("resetting", "offline") else status[self.state])
+        self.update_status_color()
         self.activity_text.set(detail)
         if detail:
             self.activity_label.grid()
@@ -339,6 +646,26 @@ class Overlay:
             self.activity_label.grid_remove()
         reset_available = self.state in ("busy", "question", "result") or (self.state == "idle" and self.phone_busy)
         self.new.state(["!disabled"] if reset_available else ["disabled"])
+        self.refresh_activity_drawer()
+
+    def refresh_activity_drawer(self):
+        self.activity_drawer.refresh(
+            desktop_running=self.state == "busy" and not self.phone_busy and bool(self.pause_event),
+            desktop_paused=self.state == "question" and self.question_reason == "USER_PAUSE" and not self.phone_busy,
+            phone_running=self.phone_busy, phone_awaiting=self.phone_awaiting, phone_paused=self.phone_paused,
+            requesting_pause=self.pause_requested,
+        )
+
+    def toggle_activity_drawer(self):
+        self.activity_drawer.toggle()
+        self.activity_button.configure(text="Hide activity" if self.activity_drawer.is_open else "Activity")
+        self.refresh_activity_drawer()
+
+    def update_status_color(self):
+        label = self.status.get()
+        color = self.color(ERROR if label == "Offline" else READY if label == "Ready" else ACCENT)
+        self.status_label.configure(fg=color)
+        self.status_dot.itemconfigure(self.status_indicator, fill=color)
 
     def set_activity(self, source, text):
         one_line = " ".join(text.split())
@@ -381,7 +708,11 @@ class Overlay:
             if line.startswith(prompt):
                 line = line[len(prompt):]
                 break
-        for prefix in PROTOCOL + PROGRESS:
+        attempt = model_attempt(line)
+        if attempt:
+            self.events.put(("model-usage", attempt))
+            return
+        for prefix in (*PROTOCOL, *PROGRESS, PLANNER_REQUEST):
             if line.startswith(prefix):
                 self.events.put((prefix, line[len(prefix):].strip()))
                 return
@@ -395,12 +726,25 @@ class Overlay:
         self.root.deiconify()
         self.root.update_idletasks()
         hwnd = self.window_handle()
+        if self.caption_icon:
+            win.SendMessageW(hwnd, 0x0080, 0, self.caption_icon)  # WM_SETICON, ICON_SMALL
+        blend_window_frame(hwnd, self.color(SURFACE), self.color(INK), self.dark)
         with VirtualDesktopManager() as desktops:
             desktops.follow(hwnd, self.previous)
+        if self.raise_timer is not None:
+            self.root.after_cancel(self.raise_timer)
+        # Raise above the current app even when Windows declines activation.
+        # Return to normal stacking so Alt+Tab can put another window above Nova.
+        self.root.attributes("-topmost", True)
         self.root.lift()
         win.SetForegroundWindow(hwnd)
         self.box.focus_force()
+        self.raise_timer = self.root.after(180, self.release_raise)
         self.visible = True
+
+    def release_raise(self):
+        self.raise_timer = None
+        self.root.attributes("-topmost", False)
 
     def window_handle(self):
         return win.GetAncestor(self.root.winfo_id(), 2)
@@ -418,6 +762,7 @@ class Overlay:
         return "break"
 
     def hide(self):
+        self.end_voice()
         if self.stop:
             self.stop.set()
         self.root.withdraw()
@@ -453,23 +798,26 @@ class Overlay:
         except (OSError, ValueError):
             return False
 
-    def send(self):
-        text = self.draft()
+    def send(self, spoken=None):
+        text = self.draft() if spoken is None else spoken
         if not text or self.stop:
-            return
+            return False
         if self.is_reset(text):
-            if self.start_fresh(text):
-                self.box.delete("1.0", "end")
-            return
+            reset = self.start_fresh(text)
+            if reset:
+                if spoken is None:
+                    self.box.delete("1.0", "end")
+            return reset
         if self.state not in ("idle", "question", "result"):
-            return
+            return False
         if self.state == "question":
             control = text.strip().lower().rstrip(".!?")
             if control in ("a", "guidance"):
                 self.append("You", text)
                 self.append("Nova", "What would you like me to change or try? Send your guidance in the next message.")
-                self.box.delete("1.0", "end")
-                return
+                if spoken is None:
+                    self.box.delete("1.0", "end")
+                return False
             if control in ("c", "continue") and self.question_reason in ("USER_PAUSE", "STRATEGY_GUIDANCE"):
                 data = "c"
             else:
@@ -478,27 +826,71 @@ class Overlay:
             # KeyboardInput already accepts multiline paste.
             if any(line in (":end", ":paste", ":reset") for line in text.splitlines()) or text.lower() in ("q", "quit"):
                 self.info.set("Use Start fresh to reset Nova, or close the window to quit.")
-                return
+                return False
             data = ("v\n" if self.state == "result" else "") + ":paste\n" + text + "\n:end"
         if not self.write(data):
-            return
+            return False
+        self.metrics.start("desktop", fresh=self.state != "question")
+        self.activity_drawer.select("desktop", fresh=self.state != "question")
         self.append("You", text)
-        self.box.delete("1.0", "end")
+        if spoken is None:
+            self.box.delete("1.0", "end")
         self.info.set("Shift+Enter for a new line")
         self.set_activity("local", f"Working on {text}")
         self.set_state("busy")
-        self.restore_foreground()
+        if self.voice_session:
+            self.voice_waiting = True
+            self.thinking_timer = self.root.after(1350, self.acknowledge_wait)
+        return True
 
     def request_stop(self):
-        if not self.reset_event:
+        return self.signal_named_event(self.reset_event)
+
+    @staticmethod
+    def signal_named_event(event):
+        if not event:
             return False
-        handle = kernel.OpenEventW(2, False, self.reset_event)
+        handle = kernel.OpenEventW(2, False, event)
         if not handle:
             return False
         try:
             return bool(kernel.SetEvent(handle))
         finally:
             kernel.CloseHandle(handle)
+
+    def pause_work(self, handoff=False):
+        if self.state != "busy" or self.phone_busy or self.pause_requested:
+            return
+        if not self.signal_named_event(self.pause_event):
+            self.work_notice("Couldn’t request a pause. The current action may still run.")
+            return
+        self.pause_requested = True
+        self.handoff_requested = handoff
+        self.refresh_activity_drawer()
+
+    def take_over_work(self):
+        if self.state == "question" and self.question_reason == "USER_PAUSE" and not self.phone_busy:
+            self.hide()
+        else:
+            self.pause_work(handoff=True)
+
+    def resume_work(self):
+        if self.state == "question" and self.question_reason == "USER_PAUSE" and not self.phone_busy:
+            self.restore_foreground()
+            self.send("continue")
+
+    def answer_draft_review(self, review_id, decision):
+        if self.state != "question" or self.question_reason != "MARKDOWN_DRAFT_REVIEW":
+            return
+        if self.work.review_id != review_id or decision not in ("approve", "decline"):
+            return
+        if not self.write(f":draft {decision} {review_id}"):
+            self.work_notice("Couldn’t send the review decision. Try again once Nova is available.")
+            return
+        self.metrics.start("desktop")
+        self.append("You", "Approve & save" if decision == "approve" else "Decline")
+        self.set_activity("local", "Saving the approved draft" if decision == "approve" else "Declining the draft")
+        self.set_state("busy")
 
     def start_fresh(self, label="Stop and start new instance"):
         if self.state not in ("idle", "busy", "question", "result"):
@@ -515,34 +907,193 @@ class Overlay:
 
     def retry_request(self):
         if self.write("r"):
+            self.metrics.start("desktop")
             self.append("You", "Retry")
             self.set_activity("local", "Retrying the current task")
             self.set_state("busy")
 
     def dictate(self):
+        if self.voice_session:
+            self.end_voice()
+            return
         if self.stop:
             self.stop.set()
             return
         self.stop = threading.Event()
+        self.update_wake()
         self.mic.configure(text=STOP_ICON)
         self.info.set("Listening")
         self.update_send()
         threading.Thread(target=self.capture, args=(self.stop,), daemon=True).start()
 
+    def prepare_voice(self, exe):
+        try:
+            result = subprocess.run([exe, "--cache-voice-cues"], stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
+                                    creationflags=subprocess.CREATE_NO_WINDOW, timeout=180)
+            with (Path("logs") / "voice-cues.log").open("a", encoding="utf-8") as log:
+                log.write(result.stdout)
+            for line in result.stdout.splitlines():
+                attempt = model_attempt(line)
+                if attempt:
+                    self.events.put(("model-usage", attempt))
+            result.check_returncode()
+        except (OSError, subprocess.SubprocessError):
+            logging.exception("Could not prepare HeyGen voice cues")
+
+    def play_cue(self, name, asynchronous=False):
+        path = Path("audio_output") / "voice-cues" / (name + ".wav")
+        if not path.is_file():
+            return False
+        flags = winsound.SND_FILENAME | winsound.SND_NODEFAULT
+        try:
+            winsound.PlaySound(str(path), flags | (winsound.SND_ASYNC if asynchronous else 0))
+            return True
+        except RuntimeError:
+            logging.exception("Could not play the %s voice cue", name)
+            return False
+
+    def acknowledge_wait(self):
+        self.thinking_timer = None
+        if self.voice_session and self.state == "busy":
+            self.thinking_played = self.play_cue("hold-on", asynchronous=True)
+
+    def cancel_wait_cue(self):
+        if self.thinking_timer is not None:
+            self.root.after_cancel(self.thinking_timer)
+            self.thinking_timer = None
+        if self.thinking_played:
+            winsound.PlaySound(None, 0)
+            self.thinking_played = False
+
+    def start_voice(self):
+        if self.voice_session or self.stop or self.state not in ("idle", "result", "question"):
+            return
+        self.voice_session = True
+        self.voice_retry = False
+        greetings = [name for name in ("yeah", "whats-up", "trouble") if name != self.last_greeting]
+        self.last_greeting = random.choice(greetings)
+        self.pending_voice_cue = self.last_greeting
+        self.update_wake()
+        self.listen_voice()
+
+    def end_voice(self):
+        if not self.voice_session:
+            return
+        self.voice_session = False
+        self.pending_voice_cue = None
+        self.cancel_wait_cue()
+        if self.stop:
+            self.stop.set()
+            winsound.PlaySound(None, 0)
+        self.info.set("Shift+Enter for a new line")
+        self.mic.configure(text=MIC_ICON)
+        self.update_wake()
+
+    def listen_voice(self, cue=None):
+        if not self.voice_session or self.stop or self.voice_waiting:
+            return
+        cue = cue or self.pending_voice_cue
+        self.pending_voice_cue = None
+        self.stop = stop = threading.Event()
+        self.update_wake()
+        self.mic.configure(text=STOP_ICON)
+        self.info.set("Voice chat · Listening")
+        self.update_send()
+        threading.Thread(target=self.capture_voice, args=(stop, cue), daemon=True).start()
+
+    def speech_model(self, *, hands_free=False, local_files_only=False):
+        size = "small" if hands_free else "large-v3"
+        with self.model_lock:
+            if size not in self.models:
+                from faster_whisper import WhisperModel
+                nvidia = Path(sys.prefix)/"Lib"/"site-packages"/"nvidia"
+                for lib in nvidia.glob("*/bin"):
+                    if str(lib) not in os.environ["PATH"].split(os.pathsep):
+                        os.environ["PATH"] = str(lib)+os.pathsep+os.environ["PATH"]
+                device, precision = ("cuda", "float16") if hands_free else ("auto", "default")
+                self.models[size] = WhisperModel(size, device=device, compute_type=precision,
+                                                 local_files_only=local_files_only)
+            return self.models[size]
+
+    def warm_voice_model(self):
+        from huggingface_hub.errors import LocalEntryNotFoundError
+
+        try:
+            import numpy as np
+            model = self.speech_model(hands_free=True, local_files_only=True)
+            segments, _ = model.transcribe(np.zeros(8000, dtype=np.float32), language="en", beam_size=1,
+                                          max_new_tokens=1, condition_on_previous_text=False)
+            next(segments, None)
+        except LocalEntryNotFoundError:
+            # Download only on an actual request when the model isn't installed.
+            pass
+        except Exception:
+            logging.exception("Could not warm Whisper")
+
+    def capture_voice(self, stop, cue):
+        words = None
+        try:
+            import numpy as np
+            import sounddevice as sd
+            if cue and not stop.is_set():
+                self.play_cue(cue)
+            frames = []
+            preroll = deque(maxlen=2)
+            quiet = 0
+            started = time.monotonic()
+            with self.wake.microphone:
+                if stop.is_set():
+                    return
+                with sd.InputStream(samplerate=16000, channels=1, dtype="float32", blocksize=1600) as stream:
+                    while not stop.is_set():
+                        chunk, _ = stream.read(1600)
+                        loud = np.max(np.abs(chunk)) > .012
+                        if loud and not frames:
+                            frames.extend(preroll)
+                        if loud or frames:
+                            frames.append(chunk)
+                            quiet = 0 if loud else quiet + 1
+                        else:
+                            preroll.append(chunk)
+                        if frames and (quiet >= 6 or len(frames) >= 250):
+                            break
+                        if not frames and time.monotonic() - started >= 12:
+                            break
+            if frames and not stop.is_set():
+                words = self.transcribe_turn(
+                    "Whisper Small", self.speech_model(hands_free=True), np.concatenate(frames).flatten(),
+                    beam_size=1, condition_on_previous_text=False,
+                )
+        except Exception as error:
+            self.events.put(("error", str(error)))
+        finally:
+            self.events.put(("voice-turn", (stop, None if stop.is_set() else words)))
+
+    def update_wake(self):
+        if self.voice_session or self.stop or self.closing or self.state in ("starting", "offline"):
+            self.wake.enabled.clear()
+        else:
+            self.wake.enabled.set()
+
+    def transcribe_turn(self, label, model, audio, **options):
+        success = False
+        try:
+            segments, _ = model.transcribe(audio, vad_filter=True, **options)
+            words = " ".join(segment.text.strip() for segment in segments).strip()
+            success = True
+            return words
+        finally:
+            self.events.put(("model-usage", (label, "turn", success)))
+
     def capture(self, stop):
         try:
             import numpy as np
             import sounddevice as sd
-            from faster_whisper import WhisperModel
-            if self.model is None:
-                nvidia = Path(sys.prefix)/"Lib"/"site-packages"/"nvidia"
-                for lib in nvidia.glob("*/bin"):
-                    os.environ["PATH"] = str(lib)+os.pathsep+os.environ["PATH"]
-                self.model = WhisperModel("large-v3", device="auto", compute_type="default")
+            model = self.speech_model()
             def commit(frames):
                 audio = np.concatenate(frames).flatten()
-                segments, _ = self.model.transcribe(audio, vad_filter=True)
-                words = " ".join(seg.text.strip() for seg in segments).strip()
+                words = self.transcribe_turn("Whisper Large-v3", model, audio)
                 if words:
                     self.events.put(("words", words))
             chunks = queue.Queue()
@@ -550,8 +1101,9 @@ class Overlay:
                 chunks.put(data.copy())
             frames = []
             quiet = 0
-            with sd.InputStream(samplerate=16000, channels=1, dtype="float32",
-                                blocksize=1600, callback=receive):
+            with self.wake.microphone, sd.InputStream(
+                samplerate=16000, channels=1, dtype="float32", blocksize=1600, callback=receive
+            ):
                 while not stop.is_set() or not chunks.empty():
                     try:
                         chunk = chunks.get(timeout=.1)
@@ -593,37 +1145,52 @@ class Overlay:
             self.point(x, y, False, label)
 
     def point(self, x, y, click, label=None):
-        self.animation += 1
-        token = self.animation
-        start = self.position or (x+46,y+28)
-        if start == (x,y) and not click:
-            start = (x+22,y+12)
-        self.position = (x,y)
-        def frame(i):
-            if token != self.animation:
-                return
-            px = round(start[0]+(x-start[0])*i/6)
-            py = round(start[1]+(y-start[1])*i/6)
-            self.canvas.delete("all")
-            self.canvas.create_polygon(4,4,24,17,15,18,18,28,14,30,10,20,4,25,fill="white",outline="black")
-            self.canvas.create_rectangle(22,11,152,34,fill="white",outline="#adadad")
-            self.canvas.create_text(87,22,text=label or ("Agent clicking…" if click else "Agent moving…"),fill="#171717",font=("Segoe UI",10))
-            if click and i==6:
-                self.canvas.create_oval(1,1,15,15,outline="#81bcff",width=2)
-            self.pointer.update_idletasks()
-            hwnd = win.GetAncestor(self.pointer.winfo_id(),2)
-            flags=win.GetWindowLongW(wt.HWND(hwnd),-20)
-            win.SetWindowLongW(wt.HWND(hwnd),-20,flags|0x08080020)
-            if i==0:
-                self.pointer.deiconify()
-                with VirtualDesktopManager() as desktops:
-                    desktops.follow(hwnd,win.GetForegroundWindow())
-            win.SetWindowPos(wt.HWND(hwnd),wt.HWND(-1),px-4,py-4,160,38,0x0050)
-            if i<6:
-                self.root.after(30,lambda:frame(i+1))
+        if self.pointer_timer is not None:
+            self.root.after_cancel(self.pointer_timer)
+            self.pointer_timer = None
+
+        start = self.position or (x + 22, y + 12)
+        duration = POINTER_DURATION if not click and start != (x, y) and motion_enabled() else 0
+        self.canvas.delete("all")
+        self.canvas.create_polygon(4, 4, 24, 17, 15, 18, 18, 28, 14, 30, 10, 20, 4, 25,
+                                   fill=CHAMPAGNE, outline=INK)
+        self.canvas.create_rectangle(22, 11, 152, 34, fill=PAPER, outline=TAUPE)
+        self.canvas.create_text(87, 22, text=label or ("Agent clicking…" if click else "Agent moving…"),
+                                fill=INK, font=("Segoe UI", 10))
+        if click:
+            self.canvas.create_oval(1, 1, 15, 15, outline=ACCENT, width=2)
+
+        hwnd = win.GetAncestor(self.pointer.winfo_id(), 2)
+        if not self.pointer.winfo_viewable():
+            foreground = win.GetForegroundWindow()
+            flags = win.GetWindowLongW(wt.HWND(hwnd), -20)
+            win.SetWindowLongW(wt.HWND(hwnd), -20, flags | 0x08080020)
+            with VirtualDesktopManager() as desktops:
+                desktops.follow(hwnd, foreground)
+        started = time.perf_counter()
+
+        def hide_pointer():
+            self.pointer_timer = None
+            self.position = None
+            self.pointer.withdraw()
+
+        def frame():
+            elapsed = time.perf_counter() - started
+            progress = min(1.0, elapsed / duration) if duration else 1.0
+            eased = 1 - (1 - progress) ** 3
+            px = round(start[0] + (x - start[0]) * eased)
+            py = round(start[1] + (y - start[1]) * eased)
+            self.position = (px, py)
+            win.SetWindowPos(wt.HWND(hwnd), wt.HWND(-1), px - 4, py - 4, 160, 38, 0x0010)
+            if progress < 1:
+                next_frame = min(duration, (int(elapsed * POINTER_FPS) + 1) / POINTER_FPS)
+                remaining = next_frame - (time.perf_counter() - started)
+                self.pointer_timer = self.root.after(max(1, math.ceil(1000 * remaining)), frame)
             else:
-                self.root.after(1550,lambda:self.pointer.withdraw() if token==self.animation else None)
-        frame(0)
+                self.pointer_timer = self.root.after(1550, hide_pointer)
+
+        frame()
+        self.pointer.deiconify()
 
     def hook_keyboard(self):
         # WH_KEYBOARD_LL runs on the Tk message-loop thread. Always pass keys on.
@@ -647,14 +1214,18 @@ class Overlay:
                         fg = win.GetForegroundWindow()
                         now = time.monotonic()
                         if key == 78 and all(win.GetAsyncKeyState(k)&0x8000 for k in (17,18)):
+                            self.tap = None
                             self.events.put(("open",""))
-                        elif key == 78 and self.down == {78} and not typing():
-                            if fg == self.target and now-self.tap < .30:
+                        elif key == 78 and self.down == {78} and not any(
+                            win.GetAsyncKeyState(k) & 0x8000 for k in (16, 17, 18, 91, 92)
+                        ):
+                            if self.tap is not None and fg == self.target and now - self.tap <= 0.45:
                                 self.events.put(("open",""))
-                                now = 0
-                            self.tap, self.target = now, fg
+                                self.tap = None
+                            else:
+                                self.tap, self.target = now, fg
                         else:
-                            self.tap = 0
+                            self.tap = None
             return win.CallNextHookEx(None, code, event, address)
         self.callback = on_key
         self.hook = win.SetWindowsHookExW(13, on_key, ct.windll.kernel32.GetModuleHandleW(None), 0)
@@ -662,6 +1233,7 @@ class Overlay:
             self.info.set("Global shortcut unavailable")
 
     def tick(self):
+        self.tick_timer = None
         for _ in range(100):
             try:
                 tag, data = self.events.get_nowait()
@@ -672,29 +1244,52 @@ class Overlay:
                     return
             except (ValueError, TypeError, KeyError):
                 self.info.set("Nova returned an unreadable update. See logs/desktop-ui.log.")
-        self.root.after(35, self.tick)
+        self.refresh_dashboard()
+        self.tick_timer = self.root.after(35, self.tick)
 
     def handle_event(self, tag, data):
-        if tag == "open":
+        if tag == "open" or (tag == "wake" and self.wake.enabled.is_set()):
             if not self.closing:
                 self.show()
+                if tag == "wake":
+                    self.start_voice()
+        elif tag == "wake-status":
+            if not self.closing:
+                self.wake_status.set(data)
+        elif tag == "model-usage":
+            self.metrics.record(data)
+        elif tag == PLANNER_REQUEST:
+            self.metrics.planner_request("phone" if self.phone_busy else "desktop")
+        elif tag == "usage-history":
+            self.usage_average, self.usage_samples = data
         elif tag == "exit":
             if self.closing:
                 self.destroy()
                 return True
+            self.metrics.finish("desktop", "Stopped")
+            self.metrics.finish("phone", "Stopped")
             self.set_state("offline")
             error = "Nova closed." if data == 0 else "Nova stopped unexpectedly. See logs/desktop-ui.log."
             self.append("Nova", error)
         elif tag == "[OVERLAY_READY] ":
             ready = json.loads(data or "{}")
             self.reset_event = ready.get("reset_event")
+            self.pause_event = ready.get("pause_event")
             self.phone_status.set("Phone enabled" if ready.get("twring") else "")
             if self.state == "starting":
                 self.set_state("idle")
+                if self.proc is not None:
+                    threading.Thread(target=self.warm_voice_model, daemon=True).start()
         elif tag == "input":
             if self.state == "starting":
                 self.set_state("idle")
+        elif tag == "[OVERLAY_ACTIVITY] ":
+            self.activity_drawer.update_snapshot(json.loads(data))
+            self.refresh_activity_drawer()
         elif tag == "[OVERLAY_RESULT] ":
+            self.cancel_wait_cue()
+            if self.closing:
+                return False
             if self.state == "resetting":
                 # The current task can enter its menu before our event is
                 # observed. The menu's explicit reset line closes that race.
@@ -702,7 +1297,18 @@ class Overlay:
                     self.reset_forwarded = self.write(":reset")
                 return False
             result = json.loads(data)
+            self.pause_requested = False
+            handoff = getattr(self, "handoff_requested", False)
+            self.handoff_requested = False
+            self.voice_waiting = True
             question = result.get("question")
+            outcome = result.get("outcome")
+            if question or result.get("retry"):
+                self.metrics.waiting("desktop")
+            else:
+                status = {"FAILED": "Failed", "CANCELLED": "Stopped",
+                          "PARTIAL_SUCCESS": "Partial"}.get(outcome, "Finished")
+                self.metrics.finish("desktop", status)
             self.question_reason = result.get("question_reason", "")
             answer = result.get("answer")
             if question:
@@ -711,22 +1317,63 @@ class Overlay:
                 self.append("Nova", answer or result.get("message") or "Finished.")
             self.info.set("Shift+Enter for a new line")
             self.set_state("question" if question else "result", retry=result.get("retry", False))
+            work = getattr(self, "work", None)
+            if work is not None:
+                work.deactivate_review()
+                receipt = result.get("receipt")
+                draft = result.get("draft_review")
+                if isinstance(receipt, dict) and receipt:
+                    work.receipt(receipt)
+                if question and isinstance(draft, dict):
+                    work.review(draft)
+            if handoff and self.question_reason == "USER_PAUSE":
+                self.take_over_work()
+            if not question and result.get("outcome") == "COMPLETED" and not result.get("conversational"):
+                self.notification.show()
+        elif tag == "[OVERLAY_LISTEN]":
+            if self.state in ("result", "question"):
+                self.voice_waiting = False
+                self.listen_voice()
         elif tag == "[OVERLAY_RESET] ":
+            self.cancel_wait_cue()
+            self.pause_requested = self.handoff_requested = self.phone_paused = self.phone_awaiting = False
             reset = json.loads(data)
             ready = reset.get("ready", True) if isinstance(reset, dict) else True
+            self.metrics.finish("desktop", "Stopped")
+            self.metrics.finish("phone", "Stopped")
+            if not ready:
+                self.metrics.start("desktop", fresh=True)
             self.append("Nova", reset.get("text") if isinstance(reset, dict) else reset)
             self.info.set("Shift+Enter for a new line")
             self.set_activity("local", "" if ready else "Starting the new request")
             self.set_state("idle" if ready else "busy")
             if ready and self.visible:
                 self.box.focus_set()
+            if ready:
+                self.voice_waiting = False
+                self.listen_voice()
         elif tag == "[OVERLAY_PHONE] ":
             turn = json.loads(data)
             from_user = turn.get("role") == "user"
             self.phone_busy = from_user
+            self.phone_awaiting = not from_user and bool(turn.get("awaiting"))
+            self.phone_paused = self.phone_awaiting and turn.get("question_reason") == "USER_PAUSE"
+            if from_user:
+                self.metrics.start("phone", fresh=bool(turn.get("fresh")))
+                self.activity_drawer.select("phone", fresh=bool(turn.get("fresh")))
+            elif turn.get("awaiting"):
+                self.metrics.waiting("phone")
+            else:
+                status = "Finished" if turn.get("completed") else "Ended"
+                self.metrics.finish("phone", status)
             text = turn.get("text") or ""
             self.append("You · Phone" if from_user else "Nova · Phone", text)
+            receipt = turn.get("receipt")
+            if not from_user and isinstance(receipt, dict) and receipt:
+                self.work.receipt(receipt)
             self.set_activity("phone", f"Working on {text}" if from_user else "")
+            if not self.closing and self.state != "resetting" and turn.get("completed"):
+                self.notification.show()
             if not from_user and self.state == "resetting" and not self.reset_forwarded:
                 self.reset_forwarded = self.write(":reset")
         elif tag == "[OVERLAY_ACTION] ":
@@ -736,31 +1383,62 @@ class Overlay:
             if len(coords) == 2 and all(x.lstrip("-").isdigit() for x in coords):
                 self.point(*map(int, coords), tag == "[OVERLAY_CLICK] ")
         elif tag in PROGRESS and (self.phone_busy or self.state == "busy"):
+            self.cancel_wait_cue()
             detail = {"[DEPENDENCY_RETRY] ": "Retrying the request",
                       "[PAUSE_REQUESTED] ": "Pausing after the current action"}.get(tag, data)
             self.set_activity("phone" if self.phone_busy else "local", detail)
         elif tag == "words":
             self.box.insert("insert", data + " ")
+        elif tag == "voice-turn":
+            stop, words = data
+            if stop is not self.stop:
+                return False
+            self.stop = None
+            self.update_wake()
+            self.update_send()
+            if not self.voice_session:
+                return False
+            if words:
+                self.voice_retry = False
+                if words.lower().strip(" .!?") in ("stop listening", "end voice chat"):
+                    self.end_voice()
+                elif not self.send(words):
+                    self.listen_voice()
+            elif words == "" and not self.voice_retry:
+                self.voice_retry = True
+                self.listen_voice("again")
+            else:
+                self.end_voice()
         elif tag == "mic-off":
             self.stop = None
+            self.update_wake()
             self.mic.configure(text=MIC_ICON)
             if self.info.get() == "Listening":
                 self.info.set("Shift+Enter for a new line")
             self.update_send()
         elif tag == "error":
+            self.end_voice()
             self.info.set("Dictation unavailable. Check your microphone and voice setup.")
             self.append("Nova", f"Dictation unavailable. {data}")
         return False
 
     def destroy(self):
+        self.wake.close()
+        self.notification.close()
+        for timer in (self.tick_timer, self.pointer_timer):
+            if timer is not None:
+                self.root.after_cancel(timer)
         if self.hook:
             win.UnhookWindowsHookEx(wt.HANDLE(self.hook))
         self.root.destroy()
+        if self.caption_icon:
+            win.DestroyIcon(self.caption_icon)
 
     def close(self):
         if self.closing:
             return
         self.closing = True
+        self.wake.close()
         if self.proc is None or self.proc.poll() is not None:
             self.destroy()
             return
@@ -774,5 +1452,12 @@ class Overlay:
 
 
 if __name__ == "__main__":
-    app = Overlay(sys.argv[1])
+    Path("logs").mkdir(exist_ok=True)
+    logging.basicConfig(filename=Path("logs") / "desktop-features.log", encoding="utf-8",
+                        format="%(asctime)s %(levelname)s %(message)s", level=logging.INFO)
+    try:
+        app = Overlay(sys.argv[1])
+    except Exception:
+        logging.exception("Nova desktop startup failed")
+        raise
     app.root.mainloop()

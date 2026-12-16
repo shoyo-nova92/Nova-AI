@@ -1,6 +1,7 @@
 #include "session_journal.hpp"
 #include "adaptive_runtime.hpp"
 #include "runtime_control.hpp"
+#include "utf8_text.hpp"
 #include <iostream>
 #include <fstream>
 using nlohmann::json;
@@ -121,6 +122,74 @@ int main(){
   unsigned calls=0,actions=0;bool graph=false;
   AdaptiveRuntime runtime(plan,[&](const auto&,const auto& context){if(++calls==1){auto d=operation(1);d["status"]="revise_plan";d["reason"]="Keep observed reading before dependent edits";d["steps"]=json::array({{{"id","read"},{"description","Read requested content"},{"depends_on",json::array()}},{{"id","edit"},{"description","Edit after reading"},{"depends_on",json::array({"read"})}}});d["next_operation"]=d["operation"];d.erase("operation");return reply(d);}json c=json::parse(context);graph=c["steps"][1]["depends_on"][0]=="read" && c["ready_step_ids"]==json::array({"read"});return reply({{"status","done"},{"answer","Fixture finished"}});},[&](const auto& op){++actions;return okay(op);});
   auto result=runtime.start("Read then edit");check("semantic_dependency_graph_and_first_operation_share_one_planner_turn",result.success && calls==2 && actions==1 && graph);
+ }
+ {
+  unsigned calls=0,observations=0,clicks=0;
+  bool gotLayout=false,invalidated=false;
+  AdaptiveRuntime runtime(plan,[&](const auto&,const auto& context){
+   const auto c=json::parse(context);
+   auto decision=operation(1);
+   switch(++calls){
+    case 1: case 3:
+     if(calls==3)invalidated=c.at("current_desktop_view").is_null();
+     decision["operation"]={{"name","application.observe"},{"parameters",{{"window_handle","42"}}}};
+     return reply(decision);
+    case 2: {
+     const auto& view=c.at("current_desktop_view");
+     gotLayout=view.at("evidence_id")=="observation_1" && view.at("ocr").at("controls")[0].at("text")=="Budget Review";
+     decision["operation"]={{"name","mouse.click"},{"parameters",{{"window_handle","42"},{"x",475},{"y",165}}}};
+     return reply(decision);
+    }
+    default:return reply({{"status","done"},{"answer","Budget Review is open."}});
+   }
+  },[&](const auto& op){
+   auto result=okay(op);
+   if(op.name=="application.observe"){
+    ++observations;
+    result.factsJson=json{{"desktop_view",{{"status","observed"},{"ocr",{{"status","ok"},{"controls",json::array({
+     {{"text","Budget Review"}}, {{"text",observations==1?"OPEN":"Budget Review is open"},{"x",475},{"y",165}}
+    })}}}}}}.dump();
+   }else if(op.name=="mouse.click")++clicks;
+   return result;
+  });
+  const auto result=runtime.start("Open Budget Review, under Projects in the desktop application");
+  check("desktop_overview_reaches_planner_and_is_invalidated_after_input",result.success && gotLayout && invalidated && observations==2 && clicks==1);
+ }
+ {
+  const auto folder=SessionJournal::create();
+  const std::string markdown="# Reviewed note\r\n\r\n\t- exact text and spacing  \r\n";
+  const auto contents=[](const auto& path){std::ifstream file(path,std::ios::binary);
+      return std::string(std::istreambuf_iterator<char>(file),{});};
+  for(const auto& mode:{"decline","save","occupied"}){
+   const auto path=folder/(std::string(mode)+".md");
+   unsigned calls=0,actions=0;
+   AdaptiveRuntime runtime(plan,[&](const auto&,const auto&){
+    ++calls;
+    return reply({{"status","review_markdown"},{"step_id","read"},{"path",Utf8::path(path)},
+                  {"markdown",markdown},{"sources",json::array({{{"title","Reference"},{"url","https://example.test/reference"}}})}});
+   },[&](const auto& op){++actions;return okay(op);});
+   const auto pendingResult=runtime.start("Draft a Markdown note and wait for my review before saving");
+   const auto pending=runtime.pending();
+   check("draft_preview_preserves_exact_bytes_and_does_not_write",pendingResult.outcome==RuntimeOutcome::NEEDS_USER &&
+         pending && pending->reason=="MARKDOWN_DRAFT_REVIEW" && pending->context["draft"]["markdown"]==markdown &&
+         pending->context["draft"]["sources"].size()==1 && !std::filesystem::exists(path) && actions==0);
+   if(!pending)continue;
+   runtime.answer("stale-id","approve");
+   check("stale_review_id_cannot_write",!std::filesystem::exists(path));
+   if(mode==std::string("occupied"))std::ofstream(path,std::ios::binary)<<"existing content";
+   const auto verdict=mode==std::string("decline")?"decline":"approve";
+   const auto first=runtime.answer(pending->questionId,verdict);
+   const auto duplicate=runtime.answer(pending->questionId,"approve");
+   check("repeated_draft_submission_does_not_reenter_the_planner",calls==1 && actions==0 &&
+         first.outcome==duplicate.outcome && first.savedDraftPath==duplicate.savedDraftPath);
+   if(mode==std::string("decline"))
+    check("declined_draft_and_later_approval_create_zero_files",first.outcome==RuntimeOutcome::CANCELLED && !std::filesystem::exists(path));
+   else if(mode==std::string("occupied"))
+    check("file_created_during_review_remains_untouched",first.outcome==RuntimeOutcome::FAILED && first.savedDraftPath.empty() && contents(path)=="existing content");
+   else
+    check("approved_draft_has_exact_readback_and_verified_path",first.outcome==RuntimeOutcome::COMPLETED &&
+          std::filesystem::equivalent(Utf8::toPath(first.savedDraftPath),path) && contents(path)==markdown);
+  }
  }
  return failures?1:0;
 }

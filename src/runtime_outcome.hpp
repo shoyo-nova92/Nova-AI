@@ -34,6 +34,7 @@ inline const char* causeName(RuntimeCause value) {
 }
 struct TaskResult {
     RuntimeOutcome outcome = RuntimeOutcome::FAILED;
+    bool conversational = false;
     RuntimeCause cause = RuntimeCause::UNKNOWN;
     std::string message;
     std::vector<std::string> verifiedProgress;
@@ -42,6 +43,7 @@ struct TaskResult {
     std::string recovery;
     std::string answer;
     std::string spokenAnswer;
+    std::string savedDraftPath;
     EffectAssurance effectAssurance=EffectAssurance::UNAVAILABLE;
     std::vector<EffectReport> effects;
 };

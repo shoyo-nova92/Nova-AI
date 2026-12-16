@@ -12,7 +12,8 @@ public:
     const std::string& nextGoal() const {return nextGoal_;}
     bool running() const { return running_; }
     SupervisorAction control(char key);
-    SupervisorAction readControl(std::istream& input, std::ostream& output, const TaskResult& result);
+    SupervisorAction readControl(std::istream& input, std::ostream& output, const TaskResult& result,
+                                 const std::function<void()>& outcomeReported={});
     void handleOutcome(const TaskResult& result, std::ostream& output) const;
 private:
     Branch3Runtime& runtime_;

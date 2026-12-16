@@ -21,6 +21,7 @@
 #include <vector>
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <sstream>
 #include <regex>
 #include <set>
@@ -34,6 +35,7 @@
 #include "nova_companion_process.hpp"
 #include "session_journal.hpp"
 #include "runtime_control.hpp"
+#include "desktop_control_probe.hpp"
 
 using namespace std;
 namespace fs = std::filesystem;
@@ -1189,7 +1191,8 @@ ExecutionResult PrimitiveExecutionEngine::executeValidated(const PrimitiveOperat
         result.factsJson=Utf8::dump(ShellObservation::observe(),"shell.observe");return result;
     }
     if(op.type==PrimitiveOperationType::APPLICATION_OBSERVE && op.name=="application.observe") {
-        if(op.parameters.processId.empty() && op.parameters.application.empty())return fail(op,ExecutionFailureReason::INVALID_PLAN,"application.observe requires an observed process_id or exact executable application name.",false);
+        if(op.parameters.processId.empty() && op.parameters.application.empty() && op.parameters.windowHandle.empty())
+            return fail(op,ExecutionFailureReason::INVALID_PLAN,"application.observe requires an observed window_handle, process_id, or exact executable name.",false);
         std::optional<DWORD> pid;std::optional<uintptr_t> window;
         try {
             if(!op.parameters.processId.empty()){size_t used=0;auto value=std::stoull(op.parameters.processId,&used);if(used!=op.parameters.processId.size() || value==0 || value>MAXDWORD)throw std::invalid_argument("pid");pid=static_cast<DWORD>(value);}
@@ -1197,11 +1200,21 @@ ExecutionResult PrimitiveExecutionEngine::executeValidated(const PrimitiveOperat
         }catch(...){return fail(op,ExecutionFailureReason::INVALID_PLAN,"Invalid process_id or decimal window_handle.",false);}
         fs::path target;
         if(!op.parameters.target.empty()){ExecutionResult pathFailure;if(!resolvePathForOperation(op,op.parameters.target,FilesystemAccess::DISCOVER,target,pathFailure))return pathFailure;}
+        if(window){
+            DWORD owner=0;
+            GetWindowThreadProcessId(reinterpret_cast<HWND>(*window),&owner);
+            if(!owner || (pid && *pid!=owner))
+                return fail(op,ExecutionFailureReason::TARGET_NOT_FOUND,"The observed window is unavailable or no longer belongs to the specified process.",false);
+            pid=owner;
+        }
         const auto executable=op.parameters.application.empty()?string{}:appExeFromName(op.parameters.application);
-        if(!op.parameters.application.empty() && executable.empty())return fail(op,ExecutionFailureReason::TARGET_NOT_FOUND,"No uniquely observed executable matches application.observe scope.",false);
+        if(!pid && !op.parameters.application.empty() && executable.empty())return fail(op,ExecutionFailureReason::TARGET_NOT_FOUND,"No uniquely observed executable matches application.observe scope.",false);
         auto observed=makeResult(op,ExecutionStatus::SUCCESS,ExecutionFailureReason::NONE,"Scoped application/window observation completed; only observed associations are evidence.",true,true);
         auto facts=ApplicationObservation::observe(pid,executable,target,window);
-        if(!op.parameters.query.empty()){
+        const bool overview=window && target.empty() && op.parameters.query.empty();
+        if(overview || !op.parameters.query.empty()){
+            auto& surface=facts["desktop_view"];
+            surface={{"status","foreground_required"}};
             auto& matches=facts["matching_controls"]=nlohmann::json::array();
             auto candidates=nlohmann::json::array();
             const auto query=lower(op.parameters.query);
@@ -1211,21 +1224,22 @@ ExecutionResult PrimitiveExecutionEngine::executeValidated(const PrimitiveOperat
             for(const auto& row:facts.at("windows")){
                 if(!row.value("foreground",false))continue;
                 const auto handle=row.at("window_handle").get<string>();
-                for(const auto mode:{""," -Ocr"}){
-                    const string command="powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File tools/Find-NovaDesktopControl.ps1 -Window "+handle+mode;
-                    FILE* pipe=_popen(command.c_str(),"rb");
-                    if(!pipe)continue;
-                    string output;char buf[4096];size_t count;
-                    while((count=fread(buf,1,sizeof(buf),pipe))>0)output.append(buf,count);
-                    if(_pclose(pipe)!=0)continue;
-                    auto controls=nlohmann::json::parse(output,nullptr,false);
-                    if(!controls.is_array())continue;
-                    for(auto control:controls){
+                surface={{"status","observed"},{"window_handle",handle},{"window",row}};
+                // An overview should still yield visible text when an accessibility provider is slow.
+                for(bool ocr:{overview,!overview}){
+                    auto probe=DesktopControlProbe::read(handle,ocr);
+                    auto& source=surface[ocr?"ocr":"accessibility"];
+                    source={{"status",probe.status},{"count",probe.controls.size()}};
+                    if(overview){
+                        source["controls"]=std::move(probe.controls);
+                        continue;
+                    }
+                    for(auto& control:probe.controls){
                         const auto label=lower(control.value("text",string{}));
                         control["window_handle"]=handle;
                         if(label.find(query)!=string::npos){
+                            control["match"]=label==query?"exact":"contains";
                             matches.push_back(control);
-                            if(matches.size()>=30)break;
                         }else if(candidates.size()<12 && std::any_of(terms.begin(),terms.end(),[&](const auto& word){
                             std::istringstream tokens(label);
                             for(std::string token;tokens>>token;)if(token==word)return true;
@@ -1235,10 +1249,23 @@ ExecutionResult PrimitiveExecutionEngine::executeValidated(const PrimitiveOperat
                             candidates.push_back(control);
                         }
                     }
-                    if(!matches.empty())break;
+                    if(std::any_of(matches.begin(),matches.end(),[](const auto& match){
+                        return match.at("match")=="exact" && match.contains("x") && match.contains("y");
+                    }))break;
                 }
+                if(GetForegroundWindow()!=reinterpret_cast<HWND>(static_cast<uintptr_t>(std::stoull(handle)))){
+                    surface={{"status","foreground_changed"},{"window_handle",handle}};
+                    matches.clear();
+                    candidates.clear();
+                }
+                break;
             }
             if(matches.empty())matches=std::move(candidates);
+            std::stable_sort(matches.begin(),matches.end(),[](const auto& a,const auto& b){
+                const auto rank=[](const auto& item){return (item.at("match")=="exact"?0:2)+(item.contains("x")?0:1);};
+                return rank(a)<rank(b);
+            });
+            if(matches.size()>30)matches.erase(matches.begin()+30,matches.end());
         }
         observed.factsJson=Utf8::dump(facts,"application.observe");return observed;
     }
@@ -1356,6 +1383,38 @@ ExecutionResult PrimitiveExecutionEngine::executeValidated(const PrimitiveOperat
 
 
     if (op.type == PrimitiveOperationType::APPLICATION_FOCUS && op.name == "application.focus") {
+        const auto focus=[&](HWND hwnd,DWORD pid){
+            if(GetForegroundWindow()!=hwnd){
+                ShowWindow(hwnd,SW_RESTORE);
+                SetForegroundWindow(hwnd);
+            }
+            if(GetForegroundWindow()!=hwnd)return fail(op,ExecutionFailureReason::EXECUTION_ERROR,
+                "Windows did not grant foreground focus. The target window was found.");
+            auto focused=makeResult(op,ExecutionStatus::SUCCESS,ExecutionFailureReason::NONE,
+                "Focused the application window (PID "+to_string(pid)+").",true,true);
+            auto facts=nlohmann::json::parse(focused.factsJson);
+            facts["process_id"]=pid;
+            facts["window_handle"]=std::to_string(reinterpret_cast<uintptr_t>(hwnd));
+            facts["window_observed"]=true;
+            facts["foreground_verified"]=true;
+            focused.factsJson=Utf8::dump(facts,"application.focus.facts");
+            return focused;
+        };
+        if(!op.parameters.windowHandle.empty()){
+            uintptr_t handle=0;
+            const auto& raw=op.parameters.windowHandle;
+            const auto parsed=std::from_chars(raw.data(),raw.data()+raw.size(),handle);
+            if(parsed.ec!=std::errc{} || parsed.ptr!=raw.data()+raw.size() || !handle)
+                return fail(op,ExecutionFailureReason::INVALID_PLAN,"Invalid decimal window_handle.",false);
+            const auto hwnd=reinterpret_cast<HWND>(handle);
+            DWORD pid=0;
+            GetWindowThreadProcessId(hwnd,&pid);
+            if(!pid || !IsWindowVisible(hwnd) || GetAncestor(hwnd,GA_ROOT)!=hwnd)
+                return fail(op,ExecutionFailureReason::TARGET_NOT_FOUND,"The observed top-level window is no longer visible.",false);
+            if(!op.parameters.application.empty() && !sameProcessImage(pid,appExeFromName(op.parameters.application)))
+                return fail(op,ExecutionFailureReason::TARGET_NOT_FOUND,"The observed window belongs to a different process.",false);
+            return focus(hwnd,pid);
+        }
         const string exe = appExeFromName(op.parameters.application);
         if (exe.empty())
             return fail(op, ExecutionFailureReason::UNSUPPORTED_ACTION,
@@ -1375,17 +1434,7 @@ ExecutionResult PrimitiveExecutionEngine::executeValidated(const PrimitiveOperat
         const string title = op.parameters.target;
         for (DWORD pid : pids) {
             HWND hwnd = findWindowForPid(pid, title);
-            if (hwnd) {
-                ShowWindow(hwnd, SW_RESTORE);
-                SetForegroundWindow(hwnd);
-                if (GetForegroundWindow() == hwnd) {
-                    auto focused=makeResult(op, ExecutionStatus::SUCCESS, ExecutionFailureReason::NONE,
-                        "Focused " + op.parameters.application + " window (PID " + to_string(pid) + ").", true, true);
-                    auto facts=nlohmann::json::parse(focused.factsJson);facts["process_id"]=pid;facts["window_observed"]=true;facts["foreground_verified"]=true;focused.factsJson=Utf8::dump(facts,"application.focus.facts");return focused;
-                }
-                return fail(op, ExecutionFailureReason::EXECUTION_ERROR,
-                    "Windows did not grant foreground focus. The target window was found.");
-            }
+            if(hwnd)return focus(hwnd,pid);
         }
         return fail(op, ExecutionFailureReason::TARGET_NOT_FOUND,
             "No visible window found for " + op.parameters.application +
@@ -1521,6 +1570,9 @@ ExecutionResult PrimitiveExecutionEngine::executeValidated(const PrimitiveOperat
         } catch (const std::exception&) {}
         const bool pick=op.name=="window.capture" && op.parameters.x.empty() && op.parameters.y.empty() &&
             op.parameters.endX.empty() && op.parameters.endY.empty();
+        const bool autoDrag=op.parameters.captureMode=="drag";
+        if((!op.parameters.captureMode.empty() && !autoDrag) || (autoDrag && pick))
+            return fail(op,ExecutionFailureReason::INVALID_PLAN,"Automatic capture requires drag mode and four observed region coordinates.",false);
         if (!IsWindow(window) || (!pick && (!parseCoordinate(op.parameters.x,x) || !parseCoordinate(op.parameters.y,y) ||
             !parseCoordinate(op.parameters.endX,endX) || !parseCoordinate(op.parameters.endY,endY))))
             return fail(op,ExecutionFailureReason::INVALID_PLAN,"Use an observed window and four valid screen coordinates.",false);
@@ -1555,16 +1607,39 @@ ExecutionResult PrimitiveExecutionEngine::executeValidated(const PrimitiveOperat
         RECT bounds{};
         if (!GetWindowRect(window,&bounds) || !IsWindowVisible(window) || IsIconic(window))
             return fail(op,ExecutionFailureReason::TARGET_NOT_FOUND,"The observed window is unavailable.");
-        if (pick) {
-            const auto command=std::string(".venv-win\\Scripts\\python.exe python\\nova_region_capture.py --bounds ")+
+        if(autoDrag && (GetForegroundWindow()!=window || x<bounds.left || y<bounds.top ||
+            endX>bounds.right || endY>bounds.bottom || endX-x<4 || endY-y<4))
+            return fail(op,ExecutionFailureReason::TARGET_NOT_FOUND,"The drag needs a verified region inside the foreground window.",false);
+        if (pick || autoDrag) {
+            std::cout << "[EXPLORING] " << (autoDrag?"Dragging over the observed capture region.":
+                "Drag over the area you want to capture. Press Esc to cancel.") << '\n' << std::flush;
+            auto command=std::string(".venv-win\\Scripts\\python.exe python\\nova_region_capture.py --bounds ")+
                 to_string(bounds.left)+" "+to_string(bounds.top)+" "+to_string(bounds.right)+" "+to_string(bounds.bottom);
+            if(autoDrag)command+=" --drag "+to_string(x)+" "+to_string(y)+" "+to_string(endX)+" "+to_string(endY);
             FILE* pipe=_popen(command.c_str(),"r");
             if (!pipe) return fail(op,ExecutionFailureReason::EXECUTION_ERROR,"Could not start the region selector.");
             char line[512]{};
             const bool gotLine=fgets(line,sizeof(line),pipe)!=nullptr;
-            if (_pclose(pipe)!=0 || !gotLine || RuntimeControl::isPauseRequested())
+            const auto selectorExit=_pclose(pipe);
+            if (!gotLine || RuntimeControl::isPauseRequested())
                 return fail(op,ExecutionFailureReason::EXECUTION_ERROR,"Region selection ended without a capture.");
-            const auto region=nlohmann::json::parse(line);
+            const auto region=nlohmann::json::parse(line,nullptr,false);
+            if (!region.is_object())
+                return fail(op,ExecutionFailureReason::EXECUTION_ERROR,"The region selector returned an invalid result.",false);
+            const auto selectionStatus=region.value("status",string{});
+            if (selectionStatus=="timeout" || selectionStatus=="cancelled")
+                return fail(op,ExecutionFailureReason::EXECUTION_ERROR,selectionStatus=="timeout"?
+                    "No region was selected within 60 seconds. No screenshot was saved.":
+                    "Region selection was cancelled. No screenshot was saved.",false);
+            if(selectionStatus=="interrupted")
+                return fail(op,ExecutionFailureReason::EXECUTION_ERROR,"Automatic drag lost the selector or could not acquire the mouse. No screenshot was saved.",false);
+            if (selectorExit!=0)
+                return fail(op,ExecutionFailureReason::EXECUTION_ERROR,"The region selector failed before saving an image.",false);
+            for (const auto* field:{"left","top","right","bottom"})
+                if (!region.contains(field) || !region[field].is_number_integer())
+                    return fail(op,ExecutionFailureReason::EXECUTION_ERROR,"The region selector returned incomplete bounds.",false);
+            if(autoDrag && (region["left"]!=x || region["top"]!=y || region["right"]!=endX || region["bottom"]!=endY))
+                return fail(op,ExecutionFailureReason::EXECUTION_ERROR,"The selected region differed from the observed target. No screenshot was saved.",false);
             x=region.at("left");y=region.at("top");endX=region.at("right");endY=region.at("bottom");
             RECT current{};
             if (!GetWindowRect(window,&current) || !EqualRect(&bounds,&current))

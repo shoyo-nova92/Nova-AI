@@ -21,6 +21,8 @@ public:
     void abandon();
     void setEventSink(std::function<void(const std::string&)> sink);
     void setNarrationSink(NarrationSink sink);
+    void setObservationSink(std::function<void(std::string_view,const nlohmann::json&)> sink);
+    void setConversation(const nlohmann::json& turns);
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

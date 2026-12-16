@@ -153,14 +153,16 @@ const unordered_map<string, PrimitiveDefinition> REGISTRY = {
   {o("windows","array","Visible shell window handles and native canonical folder locations."),o("observer_available","boolean","Whether the native Shell observer is available.")})},
 
  {"application.observe", d(PrimitiveOperationType::APPLICATION_OBSERVE,
-  "Read scoped process/window state without focusing or changing it. Supply observed process_id or exact executable application name, optionally window_handle and target path. Returns process instance identity, observation times, windows and direct document evidence. The runtime may derive correlated target proof from a successful exact-target launch of the same new process instance and a subsequent consistent visible document window. target_proof_level distinguishes exact, correlated and unavailable. Launch arguments, a PID or basename alone are never proof.", "application_control",
+  "Read scoped process/window state without changing it. Supply an observed window_handle, process_id, or exact executable. A foreground window_handle without query or target reads the visible layout with Windows OCR and accessibility. With a query, read matching current controls. An exact document target checks observed window associations; launch alone does not prove the target opened.", "application_control",
   s(R::NOT_APPLICABLE,R::NOT_APPLICABLE,R::OPTIONAL,R::OPTIONAL,R::NOT_APPLICABLE,{
    p("application",T::APPLICATION,R::OPTIONAL,"Exact observed executable name when process_id is unavailable."),
    p("process_id",T::INTEGER,R::OPTIONAL,"Actual observed or launch-returned process ID.",{},true,1,true,4294967295.0),
-   p("query",T::STRING,R::OPTIONAL,"Visible control name such as Play. Returns matching clickable screen points from accessibility or desktop OCR for the focused window."),
-   p("window_handle",T::STRING,R::OPTIONAL,"Decimal window_handle from an earlier scoped application observation."),
+   p("query",T::STRING,R::OPTIONAL,"Optional label to look for after reading the layout. Exact and partial matches can have screen bounds; only controls with x/y provide a click candidate."),
+   p("window_handle",T::STRING,R::OPTIONAL,"Observed decimal window handle from the desktop inventory, focus result, or an earlier observation."),
    p("target",T::FILE_PATH,R::OPTIONAL,"Exact requested document path to check against observed document/tab metadata.")}),
-  {o("processes","array","Observed matching process identities."),o("windows","array","Observed windows, visibility/title/foreground and supported target associations.")})},
+  {o("processes","array","Observed matching process identities."),o("windows","array","Observed windows, visibility/title/foreground and supported target associations."),
+   o("desktop_view","object","Foreground window layout, OCR and accessibility status and evidence. Coordinates are scoped to the returned window handle."),
+   o("matching_controls","array","Visible candidates for an optional query.")})},
 
  {"application.launch", d(PrimitiveOperationType::APPLICATION_LAUNCH,
   "Launch a registered application, or open an existing file/folder using its Windows association. Supply application, target, or both; execute a downloaded file only if explicitly requested.", "application_control",
@@ -177,11 +179,12 @@ const unordered_map<string, PrimitiveDefinition> REGISTRY = {
   {o("closed","boolean","Whether close request succeeded."),o("application","application","Application targeted.")})},
 
  {"application.focus", d(PrimitiveOperationType::APPLICATION_FOCUS,
-  "Bring an existing application window to the foreground.", "application_control",
-  s(R::NOT_APPLICABLE,R::NOT_APPLICABLE,R::REQUIRED,R::OPTIONAL,R::NOT_APPLICABLE,{
-   p("application",T::APPLICATION,R::REQUIRED,"Exact executable name observed by environment.observe, rather than a guessed process alias."),
+  "Bring an existing application window to the foreground. Prefer its exact observed window handle.", "application_control",
+  s(R::NOT_APPLICABLE,R::NOT_APPLICABLE,R::OPTIONAL,R::OPTIONAL,R::NOT_APPLICABLE,{
+   p("application",T::APPLICATION,R::OPTIONAL,"Exact observed executable name when a window handle is unavailable."),
+   p("window_handle",T::STRING,R::OPTIONAL,"Decimal window handle observed in the desktop inventory."),
    p("target",T::STRING,R::OPTIONAL,"Optional window title qualifier.")}),
-  {o("focused","boolean","Whether target window was focused."),o("application","application","Application targeted.")})},
+  {o("foreground_verified","boolean","Whether the target window became foreground."),o("window_handle","string","Foreground window handle for the next scoped observation.")})},
 
  {"text.write", d(PrimitiveOperationType::TEXT_WRITE,
   "Write exact text to a supported text target.", "text_input",
@@ -290,6 +293,7 @@ const unordered_map<string, PrimitiveDefinition> REGISTRY = {
   "Save only the requested region of an observed application window as an image. Use observed screen bounds for the requested pane. Ask for a region if its bounds cannot be established. Never substitute the entire screen.", "desktop_capture",
   s(R::NOT_APPLICABLE,R::NOT_APPLICABLE,R::NOT_APPLICABLE,R::NOT_APPLICABLE,R::NOT_APPLICABLE,{
    p("window_handle",T::STRING,R::REQUIRED,"Observed window handle."),
+   p("capture_mode",T::STRING,R::OPTIONAL,"Use drag to perform the mouse selection automatically from four observed coordinates. Omit for direct capture."),
    p("x",T::INTEGER,R::OPTIONAL,"Left screen coordinate. Omit all four coordinates to ask the user to drag a region."),
    p("y",T::INTEGER,R::OPTIONAL,"Top screen coordinate."),
    p("end_x",T::INTEGER,R::OPTIONAL,"Right screen coordinate (exclusive)."),p("end_y",T::INTEGER,R::OPTIONAL,"Bottom screen coordinate (exclusive).")}),

@@ -1,3 +1,4 @@
+#include "chatgpt_client.hpp"
 #include "openrouter_keys.hpp"
 #include <curl/curl.h>
 #include "llm_client.hpp"
@@ -68,6 +69,16 @@ LLMResponse LLMClient::generate(const string& systemPrompt, const string& userPr
     } catch (const Utf8::Error& error) {
         result.failureCategory=LLMFailureCategory::INVALID_UTF8; result.message=error.what(); return result;
     }
+    const bool experiment = setting("NOVA_CHATGPT_EXPERIMENT") == "1";
+    if (experiment && setting("NOVA_EXPERIMENT_ARM") != "nemotron") {
+        const auto began = chrono::steady_clock::now();
+        auto primary = ChatGPT::generate(systemPrompt, userPrompt, role);
+        cout << "[LLM] role=" << role << " model=chatgpt latency_ms="
+             << chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now()-began).count()
+             << " status=" << primary.message << " category=" << llmFailureName(primary.failureCategory) << '\n';
+        if (primary.success || primary.failureCategory == LLMFailureCategory::CANCELLED) return primary;
+        cout << "[LLM_MODEL_FAILOVER] role=" << role << " from=chatgpt to=nemotron\n";
+    }
     string roleKey=role;
     transform(roleKey.begin(),roleKey.end(),roleKey.begin(),[](unsigned char c){return static_cast<char>(toupper(c));});
     const auto keys = openRouterKeys(roleKey);
@@ -77,10 +88,10 @@ LLMResponse LLMClient::generate(const string& systemPrompt, const string& userPr
         return result;
     }
     const auto firstKey = activeKeyIndex.load() % keys.size();
-    const string model=setting("NOVA_"+roleKey+"_MODEL",role=="conversation" ? "google/gemma-4-26b-a4b-it:free" : setting("NOVA_MODEL","nvidia/nemotron-3-ultra-550b-a55b:free"));
+    const string model=experiment ? setting("NOVA_EXPERIMENT_NEMOTRON","nvidia/nemotron-3-ultra-550b-a55b:free") : setting("NOVA_"+roleKey+"_MODEL",role=="conversation" ? "google/gemma-4-26b-a4b-it:free" : setting("NOVA_MODEL","nvidia/nemotron-3-ultra-550b-a55b:free"));
     vector<string> models{model};
     const string fallback=setting("NOVA_"+roleKey+"_FALLBACK_MODEL",setting("NOVA_FALLBACK_MODEL"));
-    if (!fallback.empty() && fallback!=model) models.push_back(fallback);
+    if (!experiment && !fallback.empty() && fallback!=model) models.push_back(fallback);
     if (models.size() > 1) {
         const std::scoped_lock lock(modelMutex);
         const auto last = successfulModels.find(roleKey);

@@ -44,6 +44,7 @@ Desktop.ini
 
 # Local development and model-training artifacts
 /postman/
+/local/
 /tools/wakeword-training/
 /src/*_test.cpp
 /src/branch2_benchmark.cpp

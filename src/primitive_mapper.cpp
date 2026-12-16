@@ -141,6 +141,7 @@ bool assignParameter(PrimitiveParameters& output, const string& name,
     else if (name == "x") output.x = value;
     else if (name == "y") output.y = value;
     else if (name == "button") output.button = value;
+    else if (name == "capture_mode") output.captureMode = value;
     else if (name == "end_x") output.endX = value;
     else if (name == "end_y") output.endY = value;
     else if (name == "clickCount") output.clickCount = value;
