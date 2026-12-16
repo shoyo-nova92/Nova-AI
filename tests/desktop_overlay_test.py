@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
 
 from desktop_metrics import DesktopMetrics
+from desktop_island import DesktopIsland
 from desktop_orb import DesktopOrb
 from quick_overlay import Overlay
 
@@ -24,6 +25,8 @@ class DesktopOverlayTests(unittest.TestCase):
         self.overlay.closing = False
         self.overlay.state = "busy"
         self.overlay.append = Mock()
+        self.overlay.reminders = Mock()
+        self.overlay.reminders.command.return_value = None
         self.overlay.info = Mock()
         self.overlay.set_state = Mock()
         self.overlay.set_activity = Mock()
@@ -33,6 +36,25 @@ class DesktopOverlayTests(unittest.TestCase):
         self.overlay.work = Mock()
         self.overlay.metrics = DesktopMetrics(clock=lambda: self.now)
         self.overlay.events = queue.Queue()
+
+    def test_new_reminder_surfaces_once_and_dismiss_targets_displayed_id(self):
+        app = self.overlay
+        app.alert, app.alert_text, app.dismiss_alert, app.island = Mock(), Mock(), Mock(), Mock()
+        app.due_ids = {4}
+        older = dict(id=4, body="Earlier", due=100, phone=None)
+        newer = dict(id=7, body="Latest", due=101, phone=None)
+        app.reminders.poll.return_value = [older, newer]
+        app.refresh_reminders()
+        self.assertIn("Latest", app.alert_text.configure.call_args.kwargs["text"])
+        app.island.reminders.assert_called_once_with(newer, 2, True)
+        app.refresh_reminders()
+        app.notification.show.assert_called_once()
+        app.island.reminders.assert_called_with(newer, 2, False)
+        app.reminders.command.return_value = "Dismissed"
+        app.reminders.poll.return_value = [older]
+        app.dismiss_alert.configure.call_args.kwargs["command"]()
+        app.reminders.command.assert_called_once_with("dismiss reminder 7")
+        app.island.reminders.assert_called_with(older, 1, False)
 
     def test_desktop_timer_runs_through_clarification_and_stops_at_completion(self):
         overlay = self.overlay
@@ -237,6 +259,78 @@ class DesktopOrbTests(unittest.TestCase):
 
 
 class DesktopThemeTests(unittest.TestCase):
+    def test_hover_frames_run_between_dashboard_ticks_and_reverse_cleanly(self):
+        root = tk.Tk()
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        app = SimpleNamespace(root=root, status=tk.StringVar(value="Ready"),
+                              wake_status=tk.StringVar(value="Listening"), task_time=tk.StringVar())
+        with patch("desktop_island.time.monotonic", return_value=10) as clock, (
+            patch.object(tk.Toplevel, "winfo_pointerxy", return_value=(0, 300))
+        ) as pointer:
+            island = DesktopIsland(app, lambda: True)
+            pointer.return_value = (root.winfo_screenwidth() // 2, 5)
+            with (
+                patch.object(island.window, "after", return_value="frame") as schedule,
+                patch.object(island.window, "after_cancel") as cancel,
+            ):
+                island.enter(None)
+                self.assertEqual(schedule.call_args.args[0], 7)
+                clock.return_value += .007
+                schedule.call_args.args[1]()
+                self.assertGreater(island.size[0], 108)
+                self.assertLess(island.size[0], 120)
+                pointer.return_value = (0, 300)
+                clock.return_value += .1
+                island.update()
+                cancel.assert_called_once_with("frame")
+                clock.return_value += .25
+                schedule.call_args.args[1]()
+                self.assertEqual(island.size, (108, 18))
+                self.assertIsNone(island.frame)
+                self.assertFalse(island.precise_timer)
+
+    def test_island_hover_pin_and_reminder_timeout_without_motion(self):
+        root = tk.Tk()
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        app = SimpleNamespace(root=root, status=tk.StringVar(value="Ready"),
+                              wake_status=tk.StringVar(value="Listening for Hey Nova"),
+                              task_time=tk.StringVar(value="00:14"), reminder_reply=Mock())
+        with patch("desktop_island.time.monotonic", return_value=100) as clock, (
+            patch.object(tk.Toplevel, "winfo_pointerxy", return_value=(0, 300))
+        ) as pointer:
+            island = DesktopIsland(app, lambda: False)
+            self.assertEqual(island.mode, "bar")
+            pointer.return_value = (root.winfo_screenwidth() // 2, 5)
+            island.update()
+            self.assertEqual(island.mode, "status")
+            island.click(None)
+            island.pin(None)
+            island.update()
+            self.assertIsNone(island.pending)
+            self.assertEqual(island.mode, "orb")
+            pointer.return_value = (0, 300)
+            island.pin(None)
+            island.reminders(dict(id=9, body="Check notes", due=99), 2, True)
+            clock.return_value = 111
+            island.update()
+            self.assertEqual(island.mode, "due")
+            clock.return_value = 112
+            island.update()
+            self.assertEqual(island.mode, "bar")
+            item, = island.canvas.find_withtag("label")
+            self.assertEqual(island.canvas.itemcget(item, "text"), "2 due")
+            island.pin(None)
+            island.update()
+            self.assertEqual(island.mode, "orb")
+            item, = island.canvas.find_withtag("label")
+            self.assertEqual(island.canvas.itemcget(item, "text"), "2 due")
+            pointer.return_value = (root.winfo_screenwidth() // 2, 5)
+            island.update()
+            island.dismiss.invoke()
+            app.reminder_reply.assert_called_once_with("dismiss reminder 9")
+
     def test_theme_button_recolors_chat_composer_and_orb_without_replacing_windows(self):
         root = tk.Tk()
         root.withdraw()

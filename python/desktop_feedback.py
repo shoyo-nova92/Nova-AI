@@ -42,12 +42,12 @@ class CompletionNotification:
         self.data.flags = 0x02 | 0x04  # NIF_ICON | NIF_TIP
         self.registered = bool(self.send(0, ct.byref(self.data)))  # NIM_ADD
 
-    def show(self):
+    def show(self, message="Your task is complete. Open Nova to see the result."):
         if not self.registered:
             self.register()
         self.data.flags = 0x10  # NIF_INFO
         self.data.title = "Nova"
-        self.data.text = "Your task is complete. Open Nova to see the result."
+        self.data.text = message
         self.data.info_flags = 0x01 | 0x10  # NIIF_INFO | NIIF_NOSOUND
         shown = bool(self.send(1, ct.byref(self.data)))  # NIM_MODIFY
         if not shown and self.registered:

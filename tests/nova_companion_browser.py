@@ -236,7 +236,6 @@ class NovaProcess:
             f"NOVA_COMPANION_PAIRING_FILE={pairing_file}\n"
             "NOVA_BROWSER_MODE=companion\n"
             "NOVA_TTS_ENABLED=0\n"
-            "NOVA_CALLS_ENABLED=0\n"
             "NOVA_SEPARATE_ROUTER=0\n"
             "NOVA_SEPARATE_DECOMPOSER=0\n",
             encoding="utf-8",

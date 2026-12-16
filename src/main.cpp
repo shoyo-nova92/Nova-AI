@@ -360,7 +360,10 @@ int main(int argc, char** argv) {
     TwringInput twring;
     const bool phoneEnabled = twring.start();
     if (overlay) std::cout << "[OVERLAY_READY] " << nlohmann::json{
-        {"twring",phoneEnabled},{"reset_event",resetSignal.name()},{"pause_event",pauseSignal.name()}}.dump() << '\n';
+        {"twring",phoneEnabled},
+        {"twring_profile",phoneEnabled && _wgetenv(L"CORD_CONNECT_CONFIG_DIR")
+            ? Utf8::path(std::filesystem::path(_wgetenv(L"CORD_CONNECT_CONFIG_DIR"))) : ""},
+        {"reset_event",resetSignal.name()},{"pause_event",pauseSignal.name()}}.dump() << '\n';
     const auto pollPhone = [&] {
         twring.poll([&](const std::string& envelope) {
             const std::string text(SessionCommands::phoneText(envelope));

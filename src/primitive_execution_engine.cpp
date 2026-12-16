@@ -745,11 +745,10 @@ ExecutionResult PrimitiveExecutionEngine::executeValidated(const PrimitiveOperat
     if (NovaCompanion::enabled() && op.name=="browser.download")
         return fail(op,ExecutionFailureReason::UNSUPPORTED_ACTION,"Nova Companion does not control browser downloads. Use Brave directly.");
 
-    if(op.name=="connection.sources" || op.name=="clock.now" || op.name=="notion.read" || op.name=="notion.children" || op.name=="notion.query" || op.name=="voice.call"){
+    if(op.name=="connection.sources" || op.name=="clock.now" || op.name=="notion.read" || op.name=="notion.children" || op.name=="notion.query"){
         nlohmann::json facts;
         if(op.name=="connection.sources")facts=ConnectedServices::sources();
         else if(op.name=="clock.now")facts=ConnectedServices::clock();
-        else if(op.name=="voice.call")facts=ConnectedServices::call(op.parameters.content,op.parameters.requestId,op.parameters.confirmation);
         else facts=ConnectedServices::notion(op.name,op.parameters.target,op.parameters.query,op.parameters.offset,op.parameters.content);
         const bool success=facts.value("success",false);
         auto out=makeResult(op,success?ExecutionStatus::SUCCESS:ExecutionStatus::FAILED,success?ExecutionFailureReason::NONE:ExecutionFailureReason::EXECUTION_ERROR,

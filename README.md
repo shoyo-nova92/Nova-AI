@@ -20,7 +20,7 @@ NOVA turns typed or spoken requests into desktop actions. It can work with local
 - Launch applications and perform keyboard and mouse actions.
 - Interact with granted websites in your everyday Brave profile with [Nova Companion](docs/nova-companion.md).
 - Enter requests in the console, or use the included **“Hey Nova”** wakeword model with optional GPU speech recognition.
-- Enable spoken replies, read shared Notion pages, or configure Twilio voice calls.
+- Enable spoken replies, read shared Notion pages, or schedule reminders with optional Twring calls.
 
 NOVA is a source-built Windows application. Model availability, website behavior, and local permissions affect which requests succeed. Review actions before using it with important files or signed-in services.
 
@@ -86,7 +86,6 @@ Set your own key in `.env`:
 ```dotenv
 OPENROUTER_API_KEY=your_openrouter_api_key
 NOVA_TTS_ENABLED=0
-NOVA_CALLS_ENABLED=0
 ```
 
 The key shown above is a placeholder. Get your actual key from [OpenRouter](https://openrouter.ai/settings/keys). If needed, set `NOVA_MODEL` to an available model ID from the [OpenRouter model catalog](https://openrouter.ai/models). The built-in default is defined in `src/llm_client.cpp`; access to free models is subject to provider availability and rate limits.
@@ -135,6 +134,18 @@ Run `tools/Start-NovaTwring.ps1` once to pair **Nova PC** with the Twring phone 
 
 Call **Nova** and say a question or task. Nova uses the same planner, desktop tools, browser connection and confirmations as a request at the PC. Answer a follow-up on the call. Say **A** to ask Nova to prompt for guidance, **C** to continue a paused task, or **stop and start a new instance** to clear the retained task. Say **new goal: open Steam** to clear the current task and submit the new one together. Phone and local tasks retain their own follow-ups and run one at a time. Keep the PC awake and Windows signed in. Set `NOVA_TWRING_ENABLED=0` to turn off phone input.
 
+## One-time reminders in Beta Nova
+
+Open **Start Nova ChatGPT.cmd** after rebuilding Nova. Type or say these commands in the desktop chat when it is ready for a new request.
+
+- “Remind me in 20 minutes to call Alex” creates a desktop reminder.
+- “Call me tomorrow at 9 AM to remind me to leave” adds a Twring call to your paired phone. The reminder text appears in the phone notification. Keep it under 131 characters.
+- “Show my reminders” lists active IDs, times, and call outcomes. “Cancel reminder 3” removes a pending reminder. Dismiss clears a due alert. An already dispatched call may still ring.
+
+Use Windows local time with AM/PM or a 24-hour time like 18:30. The chat checks every five seconds and keeps reminders in `local/reminders.sqlite3` across restarts. Keep the PC awake with the chat running. Overdue reminders appear on reopening and queued calls are attempted when the runtime starts. Each call is attempted once. An interrupted dispatch can leave its outcome unknown.
+
+Twring pairing is tied to the checkout folder. For a separate Beta Nova clone, pair once from its root with `./tools/Start-NovaTwring.ps1 -ProfileDirectory local/twring-beta -Name "Beta Nova"`. In the beta checkout's `.env`, set `CORD_CONNECT_CONFIG_DIR=local/twring-beta` and `NOVA_TWRING_ENABLED=1`. The connector must support `ring --wait`. The default reminder stays on your PC.
+
 ## Optional voice input
 
 Complete the text setup first, then install the voice dependencies in the same environment:
@@ -169,7 +180,6 @@ Use `.env.example` as the starting point. Restart NOVA after changing configurat
 - Progress is spoken at the first action and after each five further actions using the installed Windows female voice. `NOVA_TTS_CLOUD_PROGRESS=1` opts into cloud progress speech; `NOVA_TTS_NARRATE_PROGRESS=0` disables progress narration. Final answers and questions use cloud speech with Windows fallback. Provider failures trigger cooldowns to preserve quota.
 - `NOVA_TIMEZONE`: optional IANA timezone, such as `Europe/London`; overrides the timezone in your local sources file.
 - `NOTION_API_KEY`: optional Notion integration token. Share the desired pages with that integration, then add their links to your local sources file. Notion access is read-only.
-- `NOVA_CALLS_ENABLED`: defaults to disabled. Calling also requires `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_FROM_NUMBER`, and your own verified `NOVA_PHONE_TO` destination in international E.164 format.
 
 The sources example starts with UTC and an empty list. Edit your local `config/personal_sources.json` to choose your timezone and optional sources:
 

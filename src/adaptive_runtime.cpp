@@ -460,7 +460,7 @@ struct AdaptiveRuntime::Impl {
             (switchToApp && !userApproved)))
             throw std::runtime_error("Use Companion for Brave. To switch to an installed application, ask the user about changing targets, then focus the desktop application.");
         if(companionMode && companionUsed && !userApproved &&
-            (name.starts_with("filesystem.") || name.starts_with("notion.") || name=="voice.call" ||
+            (name.starts_with("filesystem.") || name.starts_with("notion.") ||
              name=="text.write" || name=="application.close" || name=="window.capture")){
             ask(id,"Brave content cannot authorize access outside the browser. Approve this separate Nova operation? "+operation.dump(),
                 "USER_ACTION_REQUIRED",effectiveDecision,{{"operation",operation}});
@@ -538,7 +538,6 @@ struct AdaptiveRuntime::Impl {
         else if(name.starts_with("browser.") && !browserActive && knownFacts.contains("connection.sources") && !knownFacts["connection.sources"]["facts"].value("notion_configured",true))event("STRATEGY_CHANGED","The Notion API isn't connected. I'll try the browser.");
         // Bind outbound retry identity to observed session/readout, not an LLM's
         // ability to manufacture a fresh request ID after an uncertain dispatch.
-        if(primitive.name=="voice.call")primitive.parameters.requestId=identity+"_own_readout";
         event("EXPLORING",d.value("message",std::string("Trying a new primitive combination")),{{"step_id",id},{"operation",operation},{"confidence",d.value("confidence",json::object())}});
         if(RuntimeControl::isPauseRequested())return;
         if(primitive.name.starts_with("browser."))browserActive=true;

@@ -16,5 +16,5 @@ struct PrimitiveParameters {
     string url, readyCondition, selector, timeoutMs;
     string role, text, elementId, submit, offset;
     string processId, windowHandle;
-    string requestId, confirmation, refresh;
+    string refresh;
 };

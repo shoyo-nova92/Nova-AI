@@ -11,7 +11,7 @@ enum class PrimitiveOperationType {
     APPLICATION_LAUNCH, APPLICATION_CLOSE, APPLICATION_FOCUS,
     TEXT_WRITE, KEYBOARD_PRESS, KEYBOARD_TYPE, MOUSE_CLICK, MOUSE_MOVE, MOUSE_DRAG, WINDOW_CAPTURE,
     BROWSER_NAVIGATE, BROWSER_WAIT_FOR, BROWSER_OBSERVE, BROWSER_CLICK, BROWSER_TYPE, BROWSER_HOVER,
-    CONNECTION_SOURCES, CLOCK_NOW, NOTION_READ, NOTION_CHILDREN, NOTION_QUERY, VOICE_CALL,
+    CONNECTION_SOURCES, CLOCK_NOW, NOTION_READ, NOTION_CHILDREN, NOTION_QUERY,
     ENVIRONMENT_OBSERVE, BROWSER_DOWNLOAD, BROWSER_TABS, BROWSER_READ_TAB_URL, BROWSER_SELECT_TAB, APPLICATION_OBSERVE, SHELL_OBSERVE, BROWSER_SCROLL, BROWSER_PRESS
 };
 
@@ -32,7 +32,6 @@ inline string primitiveOperationTypeToString(PrimitiveOperationType type) {
         case PrimitiveOperationType::NOTION_READ: return "notion.read";
         case PrimitiveOperationType::NOTION_CHILDREN: return "notion.children";
         case PrimitiveOperationType::NOTION_QUERY: return "notion.query";
-        case PrimitiveOperationType::VOICE_CALL: return "voice.call";
         case PrimitiveOperationType::BROWSER_PRESS: return "browser.press";
         case PrimitiveOperationType::BROWSER_SCROLL: return "browser.scroll";
         case PrimitiveOperationType::SHELL_OBSERVE: return "shell.observe";

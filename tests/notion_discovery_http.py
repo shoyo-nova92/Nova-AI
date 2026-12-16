@@ -41,7 +41,7 @@ class Provider(BaseHTTPRequestHandler):
 server=ThreadingHTTPServer(('127.0.0.1',0),Provider)
 threading.Thread(target=server.serve_forever,daemon=True).start()
 binary=str(Path(sys.argv[1]).resolve())
-env={**os.environ,'NOTION_API_KEY':'fixture-notion-only','NOVA_NOTION_ENDPOINT':f'http://127.0.0.1:{server.server_port}/v1','NOVA_CALLS_ENABLED':'0'}
+env={**os.environ,'NOTION_API_KEY':'fixture-notion-only','NOVA_NOTION_ENDPOINT':f'http://127.0.0.1:{server.server_port}/v1'}
 def run(request):
     result=subprocess.run([binary],input=json.dumps(request),capture_output=True,text=True,encoding='utf-8',env=env,timeout=8)
     assert result.returncode==0,result.stderr

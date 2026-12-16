@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import queue
 import random
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -18,9 +19,11 @@ from tkinter import ttk
 from uuid import UUID
 import winsound
 
+from reminders import ROOT, Reminders, describe
 from desktop_feedback import CompletionNotification, WakeListener
 from desktop_metrics import DesktopMetrics, historical_planner_usage, model_attempt
 from desktop_orb import DesktopOrb
+from desktop_island import DesktopIsland
 from desktop_work import ActivityDrawer, TranscriptWork
 
 win = ct.windll.user32
@@ -146,6 +149,7 @@ def transparent_caption_icon():
 class Overlay:
     def __init__(self, exe):
         self.root = r = tk.Tk()
+        r.withdraw()
         r.title("")
         self.caption_icon = transparent_caption_icon()
         r.geometry("1060x680")
@@ -193,6 +197,8 @@ class Overlay:
         self.raise_timer = None
 
         self.wake = WakeListener(lambda tag, data: self.events.put((tag, data)))
+        self.reminders = Reminders()
+        self.due_ids = set()
         self.build_chat()
         threading.Thread(target=self.load_usage_history, daemon=True).start()
         self.pointer = tk.Toplevel(r)
@@ -216,9 +222,10 @@ class Overlay:
             threading.Thread(target=self.read, daemon=True).start()
             threading.Thread(target=self.prepare_voice, args=(exe,), daemon=True).start()
         self.hook_keyboard()
-        self.show()
+        self.island = DesktopIsland(self, motion_enabled)
         self.notification = CompletionNotification(self.window_handle())
         self.tick_timer = r.after(35, self.tick)
+        self.reminder_timer = r.after_idle(self.check_reminders)
 
     def build_chat(self):
         r = self.root
@@ -322,6 +329,13 @@ class Overlay:
         main.grid(row=0, column=1, sticky="nsew")
         main.columnconfigure(0, weight=1)
         main.rowconfigure(0, weight=1)
+        self.alert = tk.Frame(main, bg=CHAMPAGNE)
+        self.alert.columnconfigure(0, weight=1)
+        self.alert_text = tk.Label(self.alert, bg=CHAMPAGNE, fg=INK, anchor="w",
+                                   justify="left", wraplength=420, font=("Segoe UI", 10, "bold"))
+        self.alert_text.grid(row=0, column=0, sticky="ew", padx=12, pady=8)
+        self.dismiss_alert = ttk.Button(self.alert, text="Dismiss")
+        self.dismiss_alert.grid(row=0, column=1, padx=10)
         self.stage = stage = tk.Frame(main, bg=SURFACE)
         stage.grid(row=0, column=0, sticky="nsew", padx=28, pady=(21, 18))
         stage.columnconfigure(0, weight=1)
@@ -593,6 +607,7 @@ class Overlay:
         self.usage_bar.coords(self.usage_fill, 0, 2, width * self.usage_fraction, 8)
 
     def orb_tracking(self, _event=None):
+        self.island.orb.tracking = self.orb.tracking
         self.info.set("Orb follows your cursor" if self.orb.tracking else "Orb tracking off")
 
     def append(self, role, text):
@@ -798,6 +813,48 @@ class Overlay:
         except (OSError, ValueError):
             return False
 
+    def check_reminders(self):
+        if self.closing:
+            return
+        self.refresh_reminders()
+        self.reminder_timer = self.root.after(5000, self.check_reminders)
+
+    def refresh_reminders(self):
+        try:
+            rows = self.reminders.poll()
+        except (OSError, sqlite3.Error):
+            self.info.set("Could not read local reminders. Retrying shortly.")
+            return
+        ids = {row["id"] for row in rows}
+        arrived = bool(ids - self.due_ids)
+        newest = rows[-1] if rows else None
+        self.island.reminders(newest, len(rows), arrived)
+        if arrived:
+            self.notification.show("A reminder is due. Open Nova to see it.")
+        self.due_ids = ids
+        if not rows:
+            self.alert.grid_remove()
+            return
+        count = f" ({len(rows)} due)" if len(rows) > 1 else ""
+        message = describe(newest)
+        if len(message) > 165:
+            message = message[:160] + "…"
+        self.alert_text.configure(text=f"Reminder{count} · {message}")
+        self.dismiss_alert.configure(command=lambda: self.reminder_reply(f"dismiss reminder {newest['id']}"))
+        self.alert.grid(row=1, column=0, sticky="ew")
+
+    def reminder_reply(self, text):
+        try:
+            reply = self.reminders.command(text)
+        except (OSError, sqlite3.Error):
+            reply = "Could not access local reminders. Please check your reminder list."
+        if reply is None:
+            return False
+        self.append("You", text)
+        self.append("Nova", reply)
+        self.refresh_reminders()
+        return True
+
     def send(self, spoken=None):
         text = self.draft() if spoken is None else spoken
         if not text or self.stop:
@@ -808,6 +865,12 @@ class Overlay:
                 if spoken is None:
                     self.box.delete("1.0", "end")
             return reset
+        if self.state in ("idle", "result", "offline") and self.reminder_reply(text):
+            if spoken is None:
+                self.box.delete("1.0", "end")
+            if self.voice_session:
+                self.listen_voice()
+            return True
         if self.state not in ("idle", "question", "result"):
             return False
         if self.state == "question":
@@ -1245,6 +1308,7 @@ class Overlay:
             except (ValueError, TypeError, KeyError):
                 self.info.set("Nova returned an unreadable update. See logs/desktop-ui.log.")
         self.refresh_dashboard()
+        self.island.update()
         self.tick_timer = self.root.after(35, self.tick)
 
     def handle_event(self, tag, data):
@@ -1275,6 +1339,11 @@ class Overlay:
             ready = json.loads(data or "{}")
             self.reset_event = ready.get("reset_event")
             self.pause_event = ready.get("pause_event")
+            if ready.get("twring"):
+                profile = ready.get("twring_profile")
+                self.reminders.profile = ROOT / profile if profile else Path(os.environ["APPDATA"]) / "cord-connect"
+            self.reminders.ready = True
+            self.refresh_reminders()
             self.phone_status.set("Phone enabled" if ready.get("twring") else "")
             if self.state == "starting":
                 self.set_state("idle")
@@ -1425,7 +1494,7 @@ class Overlay:
     def destroy(self):
         self.wake.close()
         self.notification.close()
-        for timer in (self.tick_timer, self.pointer_timer):
+        for timer in (self.tick_timer, self.pointer_timer, self.reminder_timer):
             if timer is not None:
                 self.root.after_cancel(timer)
         if self.hook:

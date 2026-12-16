@@ -116,9 +116,7 @@ json sourcePlanToJson(const MultiStepPlan& plan) {
 bool assignParameter(PrimitiveParameters& output, const string& name,
                      const string& value, string& error) {
     // Keep this explicit: if the registry grows, unsupported storage fields fail loudly.
-    if (name == "request_id") output.requestId = value;
-    else if (name == "refresh") output.refresh = value;
-    else if (name == "confirmation") output.confirmation = value;
+    if (name == "refresh") output.refresh = value;
     else if (name == "name") output.name = value;
     else if (name == "location") output.location = value;
     else if (name == "application") output.application = value;
